@@ -30,6 +30,7 @@ type
     sequence: string
     incompleteUtf8: string
     discardingOsc: bool
+    legacyTitle: bool
 
 func initTerminalParser*(): TerminexParser =
   TerminexParser(state: tpsGround)
@@ -555,7 +556,10 @@ proc finishOsc[Cell, Line, Scrollback](
     parser: var TerminexParser, screen: var TerminexScreen[Cell, Line, Scrollback]
 ) =
   if not parser.discardingOsc:
-    screen.processOsc(parser.sequence)
+    if parser.legacyTitle:
+      screen.title = move(parser.sequence)
+    else:
+      screen.processOsc(parser.sequence)
   parser.sequence.setLen(0)
   parser.discardingOsc = false
   parser.state = tpsGround
@@ -608,9 +612,11 @@ proc feed*[Cell, Line, Scrollback](
         of '[':
           parser.sequence.setLen(0)
           parser.state = tpsCsi
-        of ']':
+        of ']', 'k':
           parser.sequence.setLen(0)
           parser.discardingOsc = false
+          # Screen and tmux applications use ESC k ... ST to set a title.
+          parser.legacyTitle = character == 'k'
           parser.state = tpsOsc
         of 'P', 'X', '^', '_':
           parser.sequence.setLen(0)
@@ -652,7 +658,8 @@ proc feed*[Cell, Line, Scrollback](
         screen.processControl(character)
     of tpsOsc:
       if character == '\x07':
-        parser.finishOsc(screen)
+        if not parser.legacyTitle:
+          parser.finishOsc(screen)
       elif character == '\x1b':
         parser.state = tpsOscEscape
       elif character in {'\x18', '\x1a'}:
@@ -666,7 +673,7 @@ proc feed*[Cell, Line, Scrollback](
           parser.sequence.setLen(0)
           parser.discardingOsc = true
     of tpsOscEscape:
-      if character in {'\\', '\x07'}:
+      if character == '\\' or (character == '\x07' and not parser.legacyTitle):
         parser.finishOsc(screen)
       elif character in {'\x18', '\x1a'}:
         parser.sequence.setLen(0)

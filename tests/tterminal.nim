@@ -522,6 +522,20 @@ suite "terminex terminal screen and parser":
     check screen.clipboardText == "hello"
     check screen.clipboardRequestPending
 
+  test "legacy tmux titles stay out of terminal text across chunks":
+    const title = "\x1bkec\x07ho\x1b\\"
+    for split in 0 .. title.len:
+      var
+        screen = initTerminalScreen(20, 2)
+        parser = initTerminalParser()
+      screen.feed(parser, title[0 ..< split])
+      screen.feed(parser, title[split ..< title.len] & "hi")
+      check screen.title == "echo"
+      check screen.plainText() == "hi"
+      screen.feed(parser, "\x1b]2;normal title\x07!")
+      check screen.title == "normal title"
+      check screen.plainText() == "hi!"
+
   test "device queries queue replies for the session transport":
     var
       screen = initTerminalScreen(20, 10)
@@ -725,7 +739,7 @@ suite "terminex terminal screen and parser":
           check screen.cellAt(0, 1).style.foreground == indexedTerminalColor(1)
 
   test "ignored strings retain framing through BEL and oversized payloads":
-    for introducer in ['P', 'X', '^', '_', ']']:
+    for introducer in ['P', 'X', '^', '_', ']', 'k']:
       let control =
         "\x1b" & $introducer & "2;" & repeat('a', MaxTerminalStringBytes + 8) &
         "LEAK\x1b\\"
