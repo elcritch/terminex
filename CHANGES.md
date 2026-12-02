@@ -1,5 +1,10 @@
 # Changes
 
+## 0.4.3
+
+- Parse legacy Screen and tmux title sequences without displaying the title as
+  terminal output.
+
 ## 0.4.2
 
 - Include the complete terminal parsing, numeric bounds, escape framing, and
