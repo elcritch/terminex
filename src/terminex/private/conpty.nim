@@ -266,7 +266,12 @@ proc spawnChild(
       else:
         default(WideCStringObj)
     env = newWideCString(environment)
-    startup = StartupInfoEx(startup: STARTUPINFO(cb: sizeof(StartupInfoEx).int32))
+    # Explicit null standard handles let ConPTY supply its console handles
+    # even when the host's input or output is redirected.
+    startup = StartupInfoEx(
+      startup:
+        STARTUPINFO(cb: sizeof(StartupInfoEx).int32, dwFlags: STARTF_USESTDHANDLES)
+    )
     process: PROCESS_INFORMATION
     size: csize_t
   discard initializeProcThreadAttributeList(nil, 1, 0, size)

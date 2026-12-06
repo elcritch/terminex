@@ -36,6 +36,7 @@ when terminalSessionsSupported():
       for line in 0 ..< 1_500:
         echo line, " 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
       echo "final child output"
+      stderr.writeLine("final child stderr")
       quit(9)
     if mode == "flood":
       while true:
@@ -76,6 +77,7 @@ when terminalSessionsSupported():
     doAssert session.exitCode() == 9
     doAssert bytesRead > 0
     doAssert "final child output" in session.screen.plainText()
+    doAssert "final child stderr" in session.screen.plainText()
 
   proc rearmAfterTimeout() {.async.} =
     let session = spawnChild("exchange")
@@ -95,7 +97,12 @@ when terminalSessionsSupported():
         polled.bytesRead == 0 and
         getMonoTime() - started >= initDuration(milliseconds = 25)
     doAssert sawIdle, "idle timeout never returned"
+    let pending = session.pollAsync(10_000)
+    doAssert not pending.finished
     session.write("after-timeout\r")
+    doAssert await withTimeout(pending, 3_000),
+      "terminal progress did not wake the dispatcher"
+    discard pending.read()
     while session.running() and getMonoTime() < deadline:
       discard await session.pollAsync(100)
     doAssert session.state() == tssExited, session.lastError()
