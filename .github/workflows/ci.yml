@@ -86,9 +86,12 @@ jobs:
         working-directory: .ci/atlas
         run: |
           nim installSat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force bin | Out-Null
           nim c -d:release --cc:vcc --out:bin/atlas.exe src/atlas.nim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           nim c -d:release --cc:vcc --out:bin/atlas-run.exe src/atlasrun.nim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content $env:GITHUB_PATH "$(Get-Location)\bin"
 
       - name: Install core dependencies
@@ -96,15 +99,18 @@ jobs:
 
       - name: Test native ConPTY
         timeout-minutes: 5
-        run: atlas-run tests stdlibsessions.nim -- --cc:vcc
+        # Nim 2.2.12's Windows selectors generate C that requires MinGW headers.
+        run: atlas-run tests stdlibsessions.nim -- --cc:gcc
 
       - name: Test core
-        run: |
-          atlas-run tests --skip tests/tstdlibsessions.nim -- --cc:vcc
-          atlas-run tests -- --cc:vcc --threads:off
+        run: atlas-run tests --skip tests/tstdlibsessions.nim -- --cc:gcc
+
+      - name: Test core without threads
+        run: atlas-run tests -- --cc:vcc --threads:off
 
       - name: Test threaded sessions
         if: matrix.os == 'windows-latest'
         run: |
           atlas install --features:sigils
-          atlas-run tests 'tests/tthreaded*.nim' -- --cc:vcc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          atlas-run tests 'tests/tthreaded*.nim' -- --cc:gcc

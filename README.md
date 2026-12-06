@@ -16,6 +16,8 @@ atlas-run tests
 The core import, `import terminex`, has no Sigils, Chronos, or thread requirement.
 It supports synchronous parsing and POSIX PTY polling with `--threads:off`.
 Native ConPTY sessions require threads and Windows 10 version 1809 or later.
+Use the GNU C compiler on Windows for the selector and Sigils integrations with
+Nim 2.2.12.
 To install the optional threaded adapter in this checkout:
 
 ```sh

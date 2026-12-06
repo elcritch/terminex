@@ -1041,7 +1041,7 @@ suite "terminex terminal sessions":
       check waitpid(child, status, WNOHANG) == -1
       check errno == ECHILD
       session.close()
-  else:
+  elif not terminalSessionsSupported():
     test "unsupported platforms report a catchable spawn error":
       let session = newTerminalSession()
       expect TerminexSessionError:
