@@ -46,7 +46,7 @@ when defined(features.terminex.sigils) or defined(feature.terminex.sigils):
       check not second.screenInfo().clipboardRequestPending
       check second.screen().plainText() == "other\ntext\nhistory"
 
-    when not defined(posix):
+    when not terminalSessionsSupported():
       test "unsupported native startup reports its failure through the worker":
         let session = newThreadedTerminalSession()
         defer:
@@ -55,6 +55,21 @@ when defined(features.terminex.sigils) or defined(feature.terminex.sigils):
         session.waitForCommands()
         check session.state() == tssFailed
         check session.lastError().len > 0
+    elif defined(windows):
+      test "threaded ConPTY returns output and exit from the default shell":
+        let session = spawnThreadedTerminalSession(
+          initTerminalSpawnOptions(command = "echo terminex-threaded")
+        )
+        defer:
+          session.closeAndWait()
+        let deadline = getMonoTime() + initDuration(seconds = 10)
+        while session.running() and getMonoTime() < deadline:
+          discard getCurrentSigilThread().pollAll(NonBlocking)
+          discard session.poll()
+          sleep(1)
+        check session.state() == tssExited
+        check session.exitCode() == 0
+        check "terminex-threaded" in session.screen().plainText()
 
   when defined(posix):
     type

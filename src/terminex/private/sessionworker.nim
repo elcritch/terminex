@@ -245,8 +245,8 @@ proc beginReading(worker: TerminalSessionWorker) =
     worker.watchFailed = true
     worker.scheduleMaintenance()
   else:
-    # Keep transport fallback work on the dispatcher too. Terminex currently
-    # rejects native PTY startup here; a future backend can supply readiness.
+    # The ConPTY pipe workers buffer output while this dispatcher polls the
+    # session. The stdlib adapters can subscribe to native worker notifications.
     worker.watchFailed = true
     worker.scheduleMaintenance()
 

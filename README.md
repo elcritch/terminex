@@ -2,7 +2,7 @@
 
 Terminex is a GUI-independent Nim terminal-emulator core. It provides a screen
 and scrollback model, an incremental ECMA-48/VT parser, xterm input encoding,
-and POSIX PTY session transport. An optional Sigils adapter supplies shared
+and native POSIX PTY and Windows ConPTY transports. An optional Sigils adapter supplies shared
 threaded sessions with owned screen snapshots. GUI toolkits own rendering, event translation,
 selections, and clipboard policy.
 
@@ -14,7 +14,8 @@ atlas-run tests
 ```
 
 The core import, `import terminex`, has no Sigils, Chronos, or thread requirement.
-It supports synchronous parsing and PTY polling, including `--threads:off`.
+It supports synchronous parsing and POSIX PTY polling with `--threads:off`.
+Native ConPTY sessions require threads and Windows 10 version 1809 or later.
 To install the optional threaded adapter in this checkout:
 
 ```sh
@@ -72,6 +73,29 @@ background reaper: after session destruction, an unusually delayed child may
 remain a zombie until the host process exits. This keeps a stuck child from
 blocking GUI shutdown indefinitely.
 
+On Windows, native sessions default to `%COMSPEC%` and accept a Windows shell
+path in `TerminexSpawnOptions.shell`. The child receives the selected working
+directory and environment. The transport services each ConPTY pipe on its own
+worker and feeds output into the parser on the session's owning thread. Close
+joins the workers after terminating a live child and draining the pipes.
+
+## Standard-library event loops
+
+Both adapters use `TerminexSession` and its regular screen, input, and resize
+APIs. Import the adapter you need. Both imports can coexist in one program.
+
+- `import terminex/selectorSessions` adds `session.waitPoll(timeoutMilliseconds)`
+  for callers that want to block until progress or a timeout.
+- `import terminex/asyncSessions` adds `await session.pollAsync(timeoutMilliseconds)`
+  on the owning `std/asyncdispatch` event loop. Await each call before starting
+  another poll or restarting that session.
+
+Both return `TerminexPollResult` and honor the optional `timeBudget`. A timeout
+of zero only polls. POSIX hosts with an existing selector can also watch the
+close-on-exec duplicate from `duplicateReadDescriptor()` and call `session.poll()`
+on the owning thread. The caller owns the duplicate and closes it after removing
+it from the selector.
+
 ## Owned screen snapshots
 
 Synchronous sessions can produce detached screen/history values without starting
@@ -111,8 +135,7 @@ session.processOutput("parsed on the terminal worker\r\n")
 See [examples/threaded.nim](examples/threaded.nim) for a complete offline example
 with bounded waits and explicit shutdown. `spawnThreadedTerminalSession(options)`
 also queues native process startup. Offline parsing uses the same worker API on
-every platform; native PTY startup currently requires POSIX. Windows startup
-reports `tssFailed` with an error until a native backend is available.
+every platform. Native startup uses a POSIX PTY or Windows ConPTY.
 
 Each calling thread lazily owns one dedicated Sigils/Chronos dispatcher, shared
 by its terminal sessions and separate from the general worker pool. A raw session
@@ -136,7 +159,8 @@ the signal to consume the pending notification and allow another one. Explicit
 polling also works without dispatching facade signals. Terminex supplies no GUI
 event-loop integration, native menu tracking, rendering, or clipboard policy.
 
-Healthy idle PTYs sleep on descriptor readiness. Reads yield between chunks with
+Healthy idle POSIX PTYs sleep on descriptor readiness. The Chronos adapter
+polls the ConPTY worker buffers on Windows. Reads yield between chunks with
 a 2 ms budget; a single chunk can exceed it. The first snapshot after idle is
 immediate, with at least 8 ms between ordinary publications during continuous
 output. A stalled consumer does not stop parsing: history deltas and byte counts
@@ -150,11 +174,6 @@ new sessions can start another dispatcher. Module guards also join the worker
 before its imported parser dependencies are destroyed at program exit. Hosts
 with worker tasks using their own globals can declare `TerminalWorkerLifetime`
 after those globals, or shut down explicitly before destroying them.
-
-On POSIX, synchronous integrations can use `duplicateReadDescriptor()` to watch
-readiness in another event loop. The caller owns the close-on-exec duplicate and
-must close it. Observe it only: read through `poll()` on the owning thread and
-do not change the duplicate's blocking mode.
 
 Optional `-d:terminexTrace` instrumentation records timings and identities, never
 PTY contents. Import `terminex/termtrace` and drain `takeTerminalTrace()` after
