@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        integration: [core, sigils]
+        integration: [core, sigils, sigilsStdlib]
     runs-on: ${{ matrix.os }}
     env:
-      NIM_VERSION: 2.2.10
+      NIM_VERSION: 2.2.12
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +35,7 @@ jobs:
         run: atlas env "$NIM_VERSION" --binary --github-path
 
       - name: Install dependencies
-        run: atlas install ${{ matrix.integration == 'sigils' && '--features:sigils' || '' }}
+        run: atlas install ${{ matrix.integration != 'core' && format('--features:{0}', matrix.integration) || '' }}
 
       - name: Run tests
         run: atlas-run tests
@@ -45,7 +45,7 @@ jobs:
         run: atlas-run tests -- --threads:off
 
       - name: Test worker ownership with ORC
-        if: matrix.integration == 'sigils'
+        if: matrix.integration != 'core'
         run: atlas-run tests 'tests/tthreaded*.nim' -- --mm:orc
 
       - name: Compile examples
@@ -108,9 +108,16 @@ jobs:
       - name: Test core without threads
         run: atlas-run tests -- --cc:vcc --threads:off
 
-      - name: Test threaded sessions
+      - name: Test Chronos threaded sessions
         if: matrix.os == 'windows-latest'
         run: |
           atlas install --features:sigils
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          atlas-run tests 'tests/tthreaded*.nim' -- --cc:gcc
+
+      - name: Test standard-library threaded sessions
+        if: matrix.os == 'windows-latest'
+        run: |
+          atlas install --features:sigilsStdlib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           atlas-run tests 'tests/tthreaded*.nim' -- --cc:gcc

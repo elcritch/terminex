@@ -2,10 +2,22 @@
 ## All access and shutdown calls belong to the facade's owning thread.
 
 import std/exitprocs
-import sigils/[threads, threadChronos]
+import sigils/threads
+
+const terminexThreadBackend* {.strdefine.} =
+  when defined(features.terminex.sigilsStdlib): "selector" else: "chronos"
+
+when terminexThreadBackend == "selector":
+  import sigils/threadSelectors
+  type TerminalWorkerThreadPtr* = SigilSelectorThreadPtr
+elif terminexThreadBackend == "chronos":
+  import sigils/threadChronos
+  type TerminalWorkerThreadPtr* = SigilChronosThreadPtr
+else:
+  {.error: "terminexThreadBackend must be 'selector' or 'chronos'".}
 
 var
-  dispatcher {.threadvar.}: SigilChronosThreadPtr
+  dispatcher {.threadvar.}: TerminalWorkerThreadPtr
   exitRegistered {.threadvar.}: bool
 
 proc shutdownTerminalWorkers*() {.noconv.} =
@@ -18,6 +30,8 @@ proc shutdownTerminalWorkers*() {.noconv.} =
     finally:
       try:
         dispatcher.join()
+        when terminexThreadBackend == "selector":
+          dispatcher.closeSelectorThread()
       finally:
         dispatcher = nil
 
@@ -31,12 +45,15 @@ proc `=destroy`(lifetime: TerminalWorkerLifetime) {.raises: [].} =
   except Exception:
     discard
 
-proc terminalWorkerThread*(): SigilChronosThreadPtr =
+proc terminalWorkerThread*(): TerminalWorkerThreadPtr =
   ## Borrow the calling thread's shared PTY dispatcher. It sleeps on readiness
   ## while idle and is independent of Sigils' general worker pool.
   startLocalThreadDefault()
   if dispatcher.isNil:
-    dispatcher = newSigilChronosThread()
+    when terminexThreadBackend == "selector":
+      dispatcher = newSigilSelectorThread()
+    else:
+      dispatcher = newSigilChronosThread()
     dispatcher.start()
   if not exitRegistered:
     addExitProc(shutdownTerminalWorkers)
