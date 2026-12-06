@@ -18,17 +18,17 @@ It supports synchronous parsing and POSIX PTY polling with `--threads:off`.
 Native ConPTY sessions require threads and Windows 10 version 1809 or later.
 Use the GNU C compiler on Windows for the selector and Sigils integrations with
 Nim 2.2.12.
-To install the optional threaded adapter in this checkout:
+To install the threaded adapter with the standard-library dispatcher:
 
 ```sh
-atlas install --features:sigils
+atlas install --features:sigilsStdlib
 atlas-run tests
 atlas-run tests --compile-only examples/all_compile.nim
 ```
 
-Applications can request the optional dependencies with
-`requires "gh:elcritch/terminex >= 0.4.0 [sigils]"` in their manifest. Import
-`terminex/threaded` explicitly and compile with threads and ARC, ORC, or atomicARC.
+Use `--features:sigils` for the Chronos dispatcher. Applications can request
+`[sigilsStdlib]` or `[sigils]` on their Terminex dependency. Both features provide
+`terminex/threaded` and require threads and ARC, ORC, or atomicARC.
 
 ## Use
 
@@ -139,7 +139,7 @@ with bounded waits and explicit shutdown. `spawnThreadedTerminalSession(options)
 also queues native process startup. Offline parsing uses the same worker API on
 every platform. Native startup uses a POSIX PTY or Windows ConPTY.
 
-Each calling thread lazily owns one dedicated Sigils/Chronos dispatcher, shared
+Each calling thread lazily owns one dedicated Sigils dispatcher, shared
 by its terminal sessions and separate from the general worker pool. A raw session
 moves into its worker once. Commands use Sigils `sink` arguments; screen and
 lifecycle updates cross a capacity-one RChan as owned values. The facade and its
@@ -161,7 +161,7 @@ the signal to consume the pending notification and allow another one. Explicit
 polling also works without dispatching facade signals. Terminex supplies no GUI
 event-loop integration, native menu tracking, rendering, or clipboard policy.
 
-Healthy idle POSIX PTYs sleep on descriptor readiness. The Chronos adapter
+Healthy idle POSIX PTYs sleep on descriptor readiness. The threaded adapter
 polls the ConPTY worker buffers on Windows. Reads yield between chunks with
 a 2 ms budget; a single chunk can exceed it. The first snapshot after idle is
 immediate, with at least 8 ms between ordinary publications during continuous

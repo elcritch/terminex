@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Add a `sigilsStdlib` feature for threaded terminal sessions backed by the
+  standard-library selector. The `sigils` feature continues to offer Chronos.
+
 ## 0.5.0
 
 - Add importable `terminex/selectorSessions` and `terminex/asyncSessions`

@@ -10,3 +10,6 @@ requires "unicodedb >= 0.14.0"
 feature "sigils":
   requires "sigils >= 0.31.0 [chronos]"
   requires "gh:status-im/nim-chronos >= 4.2.0"
+
+feature "sigilsStdlib":
+  requires "sigils >= 0.40.1"

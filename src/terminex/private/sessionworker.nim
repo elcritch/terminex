@@ -1,19 +1,32 @@
 ## Exclusive PTY/session ownership on the shared terminal dispatcher.
 ## UI commands arrive through Sigils; owned snapshots leave through RChan.
 
-import std/[isolation, monotimes, tables, times]
-import chronos
+import std/[isolation, monotimes, times]
 import sigils/[core, rchannels, threadProxies, threads]
 import ../[termsnapshots, termtrace, workerthreads]
 import ./sessionmessages
 when defined(posix):
   import std/posix
 
+when terminexThreadBackend == "chronos":
+  import std/tables
+  import chronos
+else:
+  import sigils/threadSelectors
+  when defined(posix):
+    from std/selectors import Event
+
 type TerminalWorkerRegistration = object
   descriptorPlusOne: cint
   token: uint64
-  registered, armed: bool
-  publishTimer, maintenanceTimer: TimerCallback
+  when terminexThreadBackend == "chronos":
+    registered, armed: bool
+    publishTimer, maintenanceTimer: TimerCallback
+  else:
+    publishTimer, maintenanceTimer: SigilTimer
+    dispatcher: TerminalWorkerThreadPtr
+    when defined(posix):
+      socket: SigilSocketEvent
 
 proc `=destroy`(registration: TerminalWorkerRegistration)
 proc `=copy`(
@@ -34,31 +47,42 @@ type TerminalSessionWorker* = ref object of AgentActor
   lastPublished: MonoTime
   outputClosed, watchFailed, dirty, outstanding: bool
 
-var workers {.threadvar.}: Table[uint64, WeakRef[TerminalSessionWorker]]
+when terminexThreadBackend == "chronos":
+  var workers {.threadvar.}: Table[uint64, WeakRef[TerminalSessionWorker]]
 
 proc closeDescriptor(registration: var TerminalWorkerRegistration) =
   when defined(posix):
     if registration.descriptorPlusOne > 0:
-      let fd = AsyncFD(registration.descriptorPlusOne - 1)
-      if registration.armed:
-        discard removeReader2(fd)
-      if registration.registered:
-        discard unregister2(fd)
-      discard posix.close(cint(fd))
+      let fd = registration.descriptorPlusOne - 1
+      when terminexThreadBackend == "chronos":
+        if registration.armed:
+          discard removeReader2(AsyncFD(fd))
+        if registration.registered:
+          discard unregister2(AsyncFD(fd))
+        registration.armed = false
+        registration.registered = false
+      else:
+        if not registration.socket.isNil:
+          registration.socket.unregister(registration.dispatcher)
+          registration.socket = nil
+      discard posix.close(fd)
       registration.descriptorPlusOne = 0
-      registration.armed = false
-      registration.registered = false
+
+template cancelTimer(registration: var TerminalWorkerRegistration, name: untyped) =
+  if not registration.name.isNil:
+    when terminexThreadBackend == "chronos":
+      clearTimer(registration.name)
+    else:
+      registration.name.cancel(registration.dispatcher)
+    registration.name = nil
 
 proc `=destroy`(registration: TerminalWorkerRegistration) =
   let owned = addr registration
-  if not owned.publishTimer.isNil:
-    clearTimer(owned.publishTimer)
-  if not owned.maintenanceTimer.isNil:
-    clearTimer(owned.maintenanceTimer)
-  `=destroy`(owned.publishTimer)
-  `=destroy`(owned.maintenanceTimer)
+  owned[].cancelTimer(publishTimer)
+  owned[].cancelTimer(maintenanceTimer)
   owned[].closeDescriptor()
-  workers.del(owned.token)
+  when terminexThreadBackend == "chronos":
+    workers.del(owned.token)
 
 proc snapshotAvailable*(worker: TerminalSessionWorker, token: uint64) {.signal.}
 proc beginRequested*(worker: AgentProxy[TerminalSessionWorker]) {.signal.}
@@ -107,37 +131,50 @@ proc publish(worker: TerminalSessionWorker) =
     recordTerminalTrace("ready", worker.registration.token)
     emit worker.snapshotAvailable(worker.registration.token)
 
-proc publishDue(data: pointer) {.gcsafe, raises: [].} =
-  let reference = workers.getOrDefault(cast[uint64](data))
-  if reference.isNil:
-    return
-  let worker = reference[]
+proc publishDue(worker: TerminalSessionWorker) =
   worker.registration.publishTimer = nil
-  try:
-    if worker.dirty and not worker.outstanding:
-      worker.publish()
-  except Exception:
-    discard
+  if worker.dirty and not worker.outstanding:
+    worker.publish()
+
+when terminexThreadBackend == "chronos":
+  proc publishDue(data: pointer) {.gcsafe, raises: [].} =
+    let reference = workers.getOrDefault(cast[uint64](data))
+    if not reference.isNil:
+      try:
+        reference[].publishDue()
+      except Exception:
+        discard
+
+else:
+  proc publishReady(worker: TerminalSessionWorker) {.slot.} =
+    worker.publishDue()
 
 proc requestPublish(worker: TerminalSessionWorker, force = false) =
   worker.dirty = true
   if force:
-    if not worker.registration.publishTimer.isNil:
-      clearTimer(worker.registration.publishTimer)
-      worker.registration.publishTimer = nil
+    worker.registration.cancelTimer(publishTimer)
     worker.publish()
   elif not worker.outstanding and worker.registration.publishTimer.isNil:
     let delay = initDuration(milliseconds = 8) - (getMonoTime() - worker.lastPublished)
     if delay.inNanoseconds <= 0:
       worker.publish()
     else:
-      worker.registration.publishTimer = setTimer(
-        Moment.fromNow(chronos.nanoseconds(delay.inNanoseconds)),
-        publishDue,
-        cast[pointer](worker.registration.token),
-      )
+      when terminexThreadBackend == "chronos":
+        worker.registration.publishTimer = setTimer(
+          Moment.fromNow(chronos.nanoseconds(delay.inNanoseconds)),
+          publishDue,
+          cast[pointer](worker.registration.token),
+        )
+      else:
+        let timer = newSigilTimer(
+          initDuration(milliseconds = (delay.inNanoseconds + 999_999) div 1_000_000),
+          count = 1,
+        )
+        timer.connect(timeout, worker, publishReady)
+        worker.registration.publishTimer = timer
+        timer.start(worker.registration.dispatcher)
 
-when defined(posix):
+when defined(posix) and terminexThreadBackend == "chronos":
   proc arm(worker: TerminalSessionWorker): bool {.gcsafe.}
 proc scheduleMaintenance(worker: TerminalSessionWorker) {.gcsafe.}
 
@@ -168,30 +205,41 @@ proc pollOutput(worker: TerminalSessionWorker) =
     worker.registration.closeDescriptor()
   worker.scheduleMaintenance()
 
-proc maintenanceDue(data: pointer) {.gcsafe, raises: [].} =
-  let reference = workers.getOrDefault(cast[uint64](data))
-  if reference.isNil:
-    return
-  let worker = reference[]
+proc maintenanceDue(worker: TerminalSessionWorker) =
   worker.registration.maintenanceTimer = nil
-  try:
-    worker.pollOutput()
-  except Exception:
-    discard
+  worker.pollOutput()
+
+when terminexThreadBackend == "chronos":
+  proc maintenanceDue(data: pointer) {.gcsafe, raises: [].} =
+    let reference = workers.getOrDefault(cast[uint64](data))
+    if not reference.isNil:
+      try:
+        reference[].maintenanceDue()
+      except Exception:
+        discard
+
+else:
+  proc maintenanceReady(worker: TerminalSessionWorker) {.slot.} =
+    worker.maintenanceDue()
 
 proc scheduleMaintenance(worker: TerminalSessionWorker) =
-  if worker.session.running() and worker.registration.maintenanceTimer.isNil and
-      (
-        worker.outputClosed or worker.watchFailed or
-        worker.session.pendingWriteBytes() > 0
-      ):
-    worker.registration.maintenanceTimer = setTimer(
-      Moment.fromNow(chronos.milliseconds(if worker.watchFailed: 16 else: 500)),
-      maintenanceDue,
-      cast[pointer](worker.registration.token),
-    )
+  if worker.session.running() and worker.registration.maintenanceTimer.isNil and (
+    worker.outputClosed or worker.watchFailed or worker.session.pendingWriteBytes() > 0
+  ):
+    let delay = if worker.watchFailed: 16 else: 500
+    when terminexThreadBackend == "chronos":
+      worker.registration.maintenanceTimer = setTimer(
+        Moment.fromNow(chronos.milliseconds(delay)),
+        maintenanceDue,
+        cast[pointer](worker.registration.token),
+      )
+    else:
+      let timer = newSigilTimer(initDuration(milliseconds = delay), count = 1)
+      timer.connect(timeout, worker, maintenanceReady)
+      worker.registration.maintenanceTimer = timer
+      timer.start(worker.registration.dispatcher)
 
-when defined(posix):
+when defined(posix) and terminexThreadBackend == "chronos":
   proc descriptorReady(data: pointer) {.gcsafe, raises: [].} =
     let reference = workers.getOrDefault(cast[uint64](data))
     if reference.isNil:
@@ -228,6 +276,17 @@ when defined(posix):
     worker.registration.armed = true
     true
 
+elif defined(posix):
+  proc descriptorReady(
+      worker: TerminalSessionWorker, fd: int, events: set[Event]
+  ) {.slot.} =
+    try:
+      worker.pollOutput()
+    except Exception:
+      worker.registration.closeDescriptor()
+      worker.watchFailed = true
+      worker.scheduleMaintenance()
+
 proc beginReading(worker: TerminalSessionWorker) =
   worker.registration.closeDescriptor()
   if not worker.session.running():
@@ -236,11 +295,21 @@ proc beginReading(worker: TerminalSessionWorker) =
     let duplicate = worker.session.duplicateReadDescriptor()
     if duplicate >= 0:
       worker.registration.descriptorPlusOne = duplicate + 1
-      if register2(AsyncFD(duplicate)).isOk:
-        worker.registration.registered = true
-        if worker.arm():
+      when terminexThreadBackend == "chronos":
+        if register2(AsyncFD(duplicate)).isOk:
+          worker.registration.registered = true
+          if worker.arm():
+            worker.watchFailed = false
+            return
+      else:
+        try:
+          let socket = worker.registration.dispatcher.newSigilSocketEvent(duplicate.int)
+          worker.registration.socket = socket
+          socket.connect(socketReady, worker, descriptorReady)
           worker.watchFailed = false
           return
+        except CatchableError:
+          discard
     worker.registration.closeDescriptor()
     worker.watchFailed = true
     worker.scheduleMaintenance()
@@ -251,7 +320,11 @@ proc beginReading(worker: TerminalSessionWorker) =
     worker.scheduleMaintenance()
 
 proc begin(worker: TerminalSessionWorker) {.slot.} =
-  workers[worker.registration.token] = worker.unsafeWeakRef()
+  when terminexThreadBackend == "chronos":
+    workers[worker.registration.token] = worker.unsafeWeakRef()
+  else:
+    worker.registration.dispatcher =
+      cast[TerminalWorkerThreadPtr](getCurrentSigilThread())
 
 proc execute(worker: TerminalSessionWorker, command: sink TerminalCommand) {.slot.} =
   if command.kind == tcAcknowledge:
@@ -296,9 +369,7 @@ proc execute(worker: TerminalSessionWorker, command: sink TerminalCommand) {.slo
       worker.session.writeLimit = command.value
     of tcClose, tcStart:
       worker.registration.closeDescriptor()
-      if not worker.registration.maintenanceTimer.isNil:
-        clearTimer(worker.registration.maintenanceTimer)
-        worker.registration.maintenanceTimer = nil
+      worker.registration.cancelTimer(maintenanceTimer)
       worker.outputClosed = false
       if command.kind == tcClose:
         worker.session.close()

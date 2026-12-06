@@ -1,5 +1,5 @@
 ## Separate process: deliberately keep a worker task active until Nim teardown.
-when defined(features.terminex.sigils) or defined(feature.terminex.sigils):
+when defined(features.terminex.sigils) or defined(features.terminex.sigilsStdlib):
   import std/[atomics, monotimes, os, times, unittest]
   import sigils/[core, threads]
   import ./support/workerlifetime
