@@ -50,3 +50,67 @@ jobs:
 
       - name: Compile examples
         run: atlas-run tests --compile-only examples/all_compile.nim
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      NIM_VERSION: 2.2.12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Nim
+        shell: pwsh
+        run: |
+          $nimVersion = $env:NIM_VERSION
+          $archive = "$env:RUNNER_TEMP\nim.zip"
+          Invoke-WebRequest "https://nim-lang.org/download/nim-${nimVersion}_x64.zip" -OutFile $archive
+          Expand-Archive $archive -DestinationPath "$env:RUNNER_TEMP\nim"
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\nim\nim-$nimVersion\bin"
+
+      - name: Check out Atlas
+        uses: actions/checkout@v4
+        with:
+          repository: nim-lang/atlas
+          ref: 6368429cbaf7145903c722025304f23b9b011f38
+          path: .ci/atlas
+
+      - name: Build Atlas
+        shell: pwsh
+        working-directory: .ci/atlas
+        run: |
+          nim installSat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force bin | Out-Null
+          nim c -d:release --cc:vcc --out:bin/atlas.exe src/atlas.nim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          nim c -d:release --cc:vcc --out:bin/atlas-run.exe src/atlasrun.nim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content $env:GITHUB_PATH "$(Get-Location)\bin"
+
+      - name: Install core dependencies
+        run: atlas install
+
+      - name: Test native ConPTY
+        timeout-minutes: 5
+        # Nim 2.2.12's Windows selectors generate C that requires MinGW headers.
+        run: atlas-run tests stdlibsessions.nim -- --cc:gcc
+
+      - name: Test core
+        run: atlas-run tests --skip tests/tstdlibsessions.nim -- --cc:gcc
+
+      - name: Test core without threads
+        run: atlas-run tests -- --cc:vcc --threads:off
+
+      - name: Test threaded sessions
+        if: matrix.os == 'windows-latest'
+        run: |
+          atlas install --features:sigils
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          atlas-run tests 'tests/tthreaded*.nim' -- --cc:gcc

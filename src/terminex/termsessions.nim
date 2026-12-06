@@ -1,9 +1,13 @@
 ## Pseudo-terminal process transport and terminal parser integration.
 
-import std/[os, times]
+import std/[monotimes, os, times]
 
 when defined(posix):
-  import std/[monotimes, posix, tables]
+  import std/[posix, tables]
+
+const HasWindowsTerminal = defined(windows) and compileOption("threads")
+when HasWindowsTerminal:
+  import ./private/conpty
 
 import ./[ringbuffer, termparser, termscreen]
 
@@ -11,8 +15,11 @@ const
   DefaultTerminalReadLimit* = 1024 * 1024
   DefaultTerminalWriteLimit* = 1024 * 1024
   TerminalReadChunkSize = 16 * 1024
-  TerminalCloseWaitMilliseconds = 250
-  TerminalClosePollMilliseconds = 5
+
+when defined(posix):
+  const
+    TerminalCloseWaitMilliseconds = 250
+    TerminalClosePollMilliseconds = 5
 
 type
   TerminexEnvironmentVariable* = object
@@ -69,6 +76,9 @@ type
     when defined(posix):
       xMasterFd: cint
       xChildPid: Pid
+      xWatchWritable: proc() {.closure, gcsafe.}
+    elif HasWindowsTerminal:
+      xConsole: WindowsTerminal
 
   TerminexSession*[Cell = TerminexCell, Line = seq[Cell], Scrollback = RingBuffer[Line]] = ref TerminexSessionObj[
     Cell, Line, Scrollback
@@ -143,6 +153,8 @@ template releaseTerminalProcess[Cell, Line, Scrollback](
       discard posix.close(session.xMasterFd)
     if session.xChildPid > 0:
       discard stopTerminalProcess(session.xChildPid)
+  elif HasWindowsTerminal:
+    session.xConsole.close()
 
 proc `=destroy`[Cell, Line, Scrollback](
     session: TerminexSessionObj[Cell, Line, Scrollback]
@@ -155,6 +167,8 @@ proc `=wasMoved`[Cell, Line, Scrollback](
   when defined(posix):
     session.xMasterFd = -1
     session.xChildPid = 0
+  elif HasWindowsTerminal:
+    session.xConsole = nil
 
 proc `=copy`[Cell, Line, Scrollback](
   destination: var TerminexSessionObj[Cell, Line, Scrollback],
@@ -190,7 +204,7 @@ func initTerminalSpawnOptions*(
   )
 
 func terminalSessionsSupported*(): bool =
-  defined(posix)
+  defined(posix) or HasWindowsTerminal
 
 when defined(posix):
   proc duplicateReadDescriptor*[Cell, Line, Scrollback](
@@ -303,10 +317,17 @@ func lastError*[Cell, Line, Scrollback](
 ): string =
   session.xError
 
-func pendingWriteBytes*[Cell, Line, Scrollback](
-    session: TerminexSession[Cell, Line, Scrollback]
-): int =
-  session.xPendingWrite.len
+when HasWindowsTerminal:
+  proc pendingWriteBytes*[Cell, Line, Scrollback](
+      session: TerminexSession[Cell, Line, Scrollback]
+  ): int =
+    session.xPendingWrite.len + session.xConsole.pendingInput()
+
+else:
+  func pendingWriteBytes*[Cell, Line, Scrollback](
+      session: TerminexSession[Cell, Line, Scrollback]
+  ): int =
+    session.xPendingWrite.len
 
 proc takeClipboardRequest*[Cell, Line, Scrollback](
     session: TerminexSession[Cell, Line, Scrollback]
@@ -385,6 +406,16 @@ when defined(posix):
     if flags < 0 or fcntl(descriptor, F_SETFL, flags or O_NONBLOCK) < 0:
       raise ioError("configure PTY")
 
+when HasWindowsTerminal:
+  proc windowsEnvironment(options: TerminexSpawnOptions): string =
+    var overrides =
+      @[("TERM", options.terminalName), ("COLORTERM", options.colorTerminal)]
+    if options.terminalProgram.len > 0:
+      overrides.add(("TERM_PROGRAM", options.terminalProgram))
+    for variable in options.environment:
+      overrides.add((variable.name, variable.value))
+    childEnvironment(overrides, options.terminalProgram.len == 0)
+
 proc start*[Cell, Line, Scrollback](
     session: TerminexSession[Cell, Line, Scrollback],
     options = initTerminalSpawnOptions(),
@@ -440,6 +471,31 @@ proc start*[Cell, Line, Scrollback](
       session.xError = error.msg
       raise
     session.xMasterFd = descriptor
+    session.xState = tssRunning
+    session.xExitCode = -1
+    session.xError.setLen(0)
+    session.xPendingWrite.setLen(0)
+  elif HasWindowsTerminal:
+    session.xConsole.close()
+    session.xConsole = nil
+    let shell =
+      if options.shell.len > 0:
+        options.shell
+      else:
+        getEnv("COMSPEC", "cmd.exe")
+    try:
+      session.xConsole = startWindowsTerminal(
+        shell,
+        options.command,
+        options.workingDirectory,
+        options.windowsEnvironment(),
+        session.xScreen.columns,
+        session.xScreen.rows,
+      )
+    except CatchableError as error:
+      session.xState = tssFailed
+      session.xError = error.msg
+      raise newException(TerminexSessionError, error.msg, error)
     session.xState = tssRunning
     session.xExitCode = -1
     session.xError.setLen(0)
@@ -524,6 +580,15 @@ proc flushInput*[Cell, Line, Scrollback](
     return
   when defined(posix):
     result = session.tryWrite()
+  elif HasWindowsTerminal:
+    result = session.xConsole.queueInput(session.xPendingWrite)
+    if result < 0:
+      session.xPendingWrite.setLen(0)
+      raise newException(TerminexSessionError, "terminal input is closed")
+    elif result == session.xPendingWrite.len:
+      session.xPendingWrite.setLen(0)
+    elif result > 0:
+      session.xPendingWrite = session.xPendingWrite[result .. ^1]
 
 proc write*[Cell, Line, Scrollback](
     session: TerminexSession[Cell, Line, Scrollback], data: string
@@ -533,10 +598,13 @@ proc write*[Cell, Line, Scrollback](
   if data.len == 0:
     return
   discard session.flushInput()
-  if session.xPendingWrite.len + data.len > session.xWriteLimit:
+  if data.len > session.xWriteLimit - session.pendingWriteBytes():
     raise newException(TerminexSessionError, "terminal input buffer is full")
   session.xPendingWrite.add data
   discard session.flushInput()
+  when defined(posix):
+    if session.xPendingWrite.len > 0 and session.xWatchWritable != nil:
+      session.xWatchWritable()
 
 when defined(posix):
   proc recordExit[Cell, Line, Scrollback](
@@ -579,7 +647,7 @@ proc poll*[Cell, Line, Scrollback](
     return
   let generation = session.xScreen.generation
   try:
-    when defined(posix):
+    when defined(posix) or HasWindowsTerminal:
       let
         timed = timeBudget.inNanoseconds > 0
         deadline =
@@ -592,24 +660,43 @@ proc poll*[Cell, Line, Scrollback](
         if consumed > 0 and timed and getMonoTime() >= deadline:
           result.readPaused = true
           break
-        var buffer =
-          newString(min(TerminalReadChunkSize, session.xReadLimit - consumed))
-        let count = posix.read(session.xMasterFd, addr buffer[0], buffer.len)
-        if count > 0:
-          buffer.setLen(count.int)
-          consumed += count.int
+        let maximum = min(TerminalReadChunkSize, session.xReadLimit - consumed)
+        when defined(posix):
+          var buffer = newString(maximum)
+          let count = posix.read(session.xMasterFd, addr buffer[0], maximum)
+          if count > 0:
+            buffer.setLen(count.int)
+            consumed += count.int
+            session.processOutput(buffer)
+          elif count < 0 and errno == EINTR:
+            discard
+          elif count < 0 and (errno == EAGAIN or errno == EWOULDBLOCK):
+            break
+          else:
+            result.outputClosed = count == 0 or (count < 0 and errno == EIO)
+            break
+        elif HasWindowsTerminal:
+          let buffer = session.xConsole.read(maximum)
+          if buffer.len == 0:
+            break
+          consumed += buffer.len
           session.processOutput(buffer)
-        elif count < 0 and errno == EINTR:
-          discard
-        elif count < 0 and (errno == EAGAIN or errno == EWOULDBLOCK):
-          break
-        else:
-          result.outputClosed = count == 0 or (count < 0 and errno == EIO)
-          break
       result.bytesRead = consumed
       result.readPaused = result.readPaused or consumed >= session.xReadLimit
-      if not result.readPaused:
-        result.processExited = session.checkExit()
+      when defined(posix):
+        if not result.readPaused:
+          result.processExited = session.checkExit()
+      elif HasWindowsTerminal:
+        result.outputClosed = session.xConsole.outputClosed()
+        let pipeError = session.xConsole.pipeError()
+        if pipeError.len > 0:
+          session.xError = pipeError
+        if not result.readPaused and session.xConsole.exitCode(session.xExitCode):
+          result.processExited = true
+          result.outputClosed = true
+          session.xState = tssExited
+          session.xConsole.close()
+          session.xConsole = nil
       let replies = session.xScreen.takePendingReplies()
       if result.outputClosed or result.processExited:
         # A failed write must not prevent draining output or collecting exit.
@@ -633,6 +720,10 @@ proc resize*[Cell, Line, Scrollback](
       )
       if terminalIoctl(session.xMasterFd, TerminalSetWindowSize, addr size) < 0:
         session.xError = "resize PTY: " & $strerror(errno)
+    elif HasWindowsTerminal:
+      let error = session.xConsole.resize(session.xScreen.columns, session.xScreen.rows)
+      if error.len > 0:
+        session.xError = error
 
 proc sendSignal*[Cell, Line, Scrollback](
     session: TerminexSession[Cell, Line, Scrollback], signal: int
@@ -647,6 +738,12 @@ proc interrupt*[Cell, Line, Scrollback](
 ): bool {.discardable.} =
   when defined(posix):
     session.sendSignal(SIGINT)
+  elif HasWindowsTerminal:
+    try:
+      session.write("\x03")
+      true
+    except TerminexSessionError:
+      false
   else:
     false
 
@@ -655,6 +752,8 @@ proc terminate*[Cell, Line, Scrollback](
 ): bool {.discardable.} =
   when defined(posix):
     session.sendSignal(SIGTERM)
+  elif HasWindowsTerminal:
+    session.running() and session.xConsole.terminate()
   else:
     false
 
@@ -672,5 +771,8 @@ proc close*[Cell, Line, Scrollback](session: TerminexSession[Cell, Line, Scrollb
     if session.xChildPid > 0:
       if stopTerminalProcess(session.xChildPid):
         session.xChildPid = 0
+  elif HasWindowsTerminal:
+    session.xConsole.close()
+    session.xConsole = nil
   session.xPendingWrite.setLen(0)
   session.xState = tssClosed

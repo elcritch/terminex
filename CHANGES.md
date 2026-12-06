@@ -1,5 +1,12 @@
 # Changes
 
+## 0.5.0
+
+- Add importable `terminex/selectorSessions` and `terminex/asyncSessions`
+  adapters for standard-library terminal readiness.
+- Run native terminal sessions on Windows through ConPTY, with bounded pipe
+  buffers and support for process exit, resize, and shutdown.
+
 ## 0.4.3
 
 - Parse legacy Screen and tmux title sequences without displaying the title as
