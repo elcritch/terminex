@@ -1,22 +1,22 @@
-import std/[asyncdispatch, monotimes, os, osproc, strutils, terminal, times, unittest]
 import terminex
-import terminex/[asyncSessions, selectorSessions]
 
 when terminalSessionsSupported():
+  import std/[asyncdispatch, monotimes, os, osproc, strutils, terminal, times, unittest]
+  import terminex/[asyncSessions, selectorSessions]
+
   const
-    ChildMode = "TERMINEX_STDLIB_TEST_CHILD"
     TestVariable = "TERMINEX_STDLIB_TEST_VALUE"
-    CloseFlood = "--terminex-close-flood"
+    RunScenario = "--terminex-scenario"
     TestTimeout = initDuration(seconds = 10)
 
   type TestSession = typeof(newTerminalSession())
 
   proc spawnChild(mode: string): TestSession =
     let options = initTerminalSpawnOptions(
+      command = mode,
       shell = getAppFilename(),
       workingDirectory = getTempDir(),
       environment = [
-        initTerminalEnvironmentVariable(ChildMode, mode),
         initTerminalEnvironmentVariable(TestVariable, "child-value"),
         initTerminalEnvironmentVariable("COLUMNS", ""),
         initTerminalEnvironmentVariable("LINES", ""),
@@ -37,101 +37,127 @@ when terminalSessionsSupported():
         echo line, " 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
       echo "final child output"
       quit(9)
-    while true:
-      stdout.write(repeat('x', 16_384))
-      stdout.flushFile()
+    if mode == "flood":
+      while true:
+        stdout.write(repeat('x', 16_384))
+        stdout.flushFile()
+    quit(99)
+
+  proc exchangeWithSelector() =
+    let session = spawnChild("exchange")
+    defer:
+      session.close()
+    let deadline = getMonoTime() + TestTimeout
+    while "ready child-value" notin session.screen.plainText() and
+        getMonoTime() < deadline and session.running():
+      discard session.waitPoll(100)
+    doAssert "ready child-value" in session.screen.plainText(), session.lastError()
+
+    session.resize(72, 18)
+    session.write("ping\r")
+    while session.running() and getMonoTime() < deadline:
+      discard session.waitPoll(100)
+    doAssert session.state() == tssExited, session.lastError()
+    doAssert session.exitCode() == 7
+    doAssert "received ping 72x18" in session.screen.plainText(),
+      session.screen.plainText()
+
+  proc drainWithAsyncDispatch() {.async.} =
+    let session = spawnChild("burst")
+    defer:
+      session.close()
+    session.readLimit = 16_384
+    let deadline = getMonoTime() + TestTimeout
+    var bytesRead = 0
+    while session.running() and getMonoTime() < deadline:
+      let polled = await session.pollAsync(100)
+      bytesRead += polled.bytesRead
+    doAssert session.state() == tssExited, session.lastError()
+    doAssert session.exitCode() == 9
+    doAssert bytesRead > 0
+    doAssert "final child output" in session.screen.plainText()
+
+  proc rearmAfterTimeout() {.async.} =
+    let session = spawnChild("exchange")
+    defer:
+      session.close()
+    let deadline = getMonoTime() + TestTimeout
+    while "ready child-value" notin session.screen.plainText() and
+        getMonoTime() < deadline and session.running():
+      discard await session.pollAsync(100)
+    doAssert "ready child-value" in session.screen.plainText(), session.lastError()
+
+    var sawIdle = false
+    while not sawIdle and getMonoTime() < deadline:
+      let started = getMonoTime()
+      let polled = await session.pollAsync(30)
+      sawIdle =
+        polled.bytesRead == 0 and
+        getMonoTime() - started >= initDuration(milliseconds = 25)
+    doAssert sawIdle, "idle timeout never returned"
+    session.write("after-timeout\r")
+    while session.running() and getMonoTime() < deadline:
+      discard await session.pollAsync(100)
+    doAssert session.state() == tssExited, session.lastError()
+    doAssert session.exitCode() == 7
+    doAssert "received after-timeout" in session.screen.plainText()
 
   proc closeFloodingChild() =
     let session = spawnChild("flood")
     defer:
       session.close()
+    session.readLimit = 16_384
     let deadline = getMonoTime() + TestTimeout
     var read = 0
     while read == 0 and getMonoTime() < deadline:
       read = session.waitPoll(100).bytesRead
-    doAssert read > 0
+    doAssert read > 0, session.lastError()
     # Leave the child alive and producing data while the transport closes.
     session.close()
     doAssert session.state() == tssClosed
 
-  let mode = getEnv(ChildMode)
-  if mode.len != 0:
-    child(mode)
-  if paramCount() == 1 and paramStr(1) == CloseFlood:
-    closeFloodingChild()
-    quit(0)
+  if paramCount() == 2:
+    case paramStr(1)
+    of "-lc":
+      child(paramStr(2))
+    of RunScenario:
+      case paramStr(2)
+      of "selector":
+        exchangeWithSelector()
+      of "async-drain":
+        waitFor drainWithAsyncDispatch()
+      of "async-timeout":
+        waitFor rearmAfterTimeout()
+      of "close":
+        closeFloodingChild()
+      else:
+        quit(99)
+      quit(0)
+    else:
+      discard
+
+  proc runIsolated(scenario: string) =
+    # A transport bug can block in the native API itself. Bound each scenario
+    # even when its in-process deadline cannot run.
+    let process = startProcess(
+      getAppFilename(), args = [RunScenario, scenario], options = {poParentStreams}
+    )
+    defer:
+      if process.running():
+        process.kill()
+        discard process.waitForExit()
+      process.close()
+    check process.waitForExit(20_000) == 0
 
   suite "Standard-library terminal sessions":
     test "selector carries input, resize, output, and process exit":
-      let session = spawnChild("exchange")
-      defer:
-        session.close()
-      let deadline = getMonoTime() + TestTimeout
-      while "ready child-value" notin session.screen.plainText() and
-          getMonoTime() < deadline and session.running():
-        discard session.waitPoll(100)
-      require "ready child-value" in session.screen.plainText()
+      runIsolated("selector")
 
-      session.resize(72, 18)
-      session.write("ping\r")
-      while session.running() and getMonoTime() < deadline:
-        discard session.waitPoll(100)
-      check session.state() == tssExited
-      check session.exitCode() == 7
-      check "received ping 72x18" in session.screen.plainText()
-
-    test "async dispatcher keeps final output across bounded read batches":
-      proc run() {.async.} =
-        let session = spawnChild("burst")
-        defer:
-          session.close()
-        session.readLimit = 16_384
-        let deadline = getMonoTime() + TestTimeout
-        var bytesRead = 0
-        while session.running() and getMonoTime() < deadline:
-          let polled = await session.pollAsync(100)
-          bytesRead += polled.bytesRead
-        check session.state() == tssExited
-        check session.exitCode() == 9
-        check bytesRead > 0
-        check "final child output" in session.screen.plainText()
-
-      waitFor run()
+    test "async dispatcher drains final output before reporting exit":
+      runIsolated("async-drain")
 
     test "async readiness can time out and re-arm before child output":
-      proc run() {.async.} =
-        let session = spawnChild("exchange")
-        defer:
-          session.close()
-        let deadline = getMonoTime() + TestTimeout
-        while "ready child-value" notin session.screen.plainText() and
-            getMonoTime() < deadline and session.running():
-          discard await session.pollAsync(100)
-        require "ready child-value" in session.screen.plainText()
+      runIsolated("async-timeout")
 
-        var sawIdle = false
-        while not sawIdle and getMonoTime() < deadline:
-          let started = getMonoTime()
-          let polled = await session.pollAsync(30)
-          sawIdle =
-            polled.bytesRead == 0 and
-            getMonoTime() - started >= initDuration(milliseconds = 25)
-        require sawIdle
-        session.write("after-timeout\r")
-        while session.running() and getMonoTime() < deadline:
-          discard await session.pollAsync(100)
-        check session.state() == tssExited
-        check session.exitCode() == 7
-        check "received after-timeout" in session.screen.plainText()
-
-      waitFor run()
-
-    test "closing a live output producer finishes in a separate process":
-      let process =
-        startProcess(getAppFilename(), args = [CloseFlood], options = {poParentStreams})
-      defer:
-        if process.running():
-          process.kill()
-          discard process.waitForExit()
-        process.close()
-      check process.waitForExit(15_000) == 0
+    test "closing a live output producer finishes":
+      runIsolated("close")
