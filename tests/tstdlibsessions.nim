@@ -3,6 +3,8 @@ import terminex
 when terminalSessionsSupported():
   import std/[asyncdispatch, monotimes, os, osproc, strutils, terminal, times, unittest]
   import terminex/[asyncSessions, selectorSessions]
+  when defined(posix):
+    import std/[tempfiles, termios]
 
   const
     TestVariable = "TERMINEX_STDLIB_TEST_VALUE"
@@ -11,16 +13,24 @@ when terminalSessionsSupported():
 
   type TestSession = typeof(newTerminalSession())
 
-  proc spawnChild(mode: string): TestSession =
+  when defined(posix):
+    const
+      InputGateVariable = "TERMINEX_STDLIB_TEST_INPUT_GATE"
+      SilentInputLength = 256 * 1024
+
+  proc spawnChild(
+      mode: string, extraEnvironment: openArray[TerminexEnvironmentVariable] = []
+  ): TestSession =
     let options = initTerminalSpawnOptions(
       command = mode,
       shell = getAppFilename(),
       workingDirectory = getTempDir(),
-      environment = [
-        initTerminalEnvironmentVariable(TestVariable, "child-value"),
-        initTerminalEnvironmentVariable("COLUMNS", ""),
-        initTerminalEnvironmentVariable("LINES", ""),
-      ],
+      environment =
+        @[
+          initTerminalEnvironmentVariable(TestVariable, "child-value"),
+          initTerminalEnvironmentVariable("COLUMNS", ""),
+          initTerminalEnvironmentVariable("LINES", ""),
+        ] & @extraEnvironment,
     )
     spawnTerminalSession(options, columns = 80, rows = 24)
 
@@ -38,6 +48,35 @@ when terminalSessionsSupported():
       echo "final child output"
       stderr.writeLine("final child stderr")
       quit(9)
+    when defined(posix):
+      if mode == "silent-input":
+        var attributes: Termios
+        let fd = stdin.getFileHandle()
+        doAssert tcGetAttr(fd, addr attributes) == 0
+        attributes.c_iflag = 0
+        attributes.c_lflag = attributes.c_lflag and not (ECHO or ICANON)
+        attributes.c_cc[VMIN] = '\1'
+        attributes.c_cc[VTIME] = '\0'
+        doAssert tcSetAttr(fd, TCSANOW, addr attributes) == 0
+        echo "ready for silent input"
+        stdout.flushFile()
+        let gate = getEnv(InputGateVariable)
+        let deadline = getMonoTime() + TestTimeout
+        while not fileExists(gate) and getMonoTime() < deadline:
+          sleep(1)
+        doAssert fileExists(gate)
+        var remaining = SilentInputLength
+        var buffer: array[4096, char]
+        while remaining > 0:
+          let received = stdin.readBuffer(addr buffer[0], min(buffer.len, remaining))
+          doAssert received > 0
+          remaining -= received
+        echo "received silent input"
+        quit(0)
+    when defined(windows):
+      if mode == "closed-input":
+        echo "output before input closed"
+        quit(0)
     if mode == "flood":
       while true:
         stdout.write(repeat('x', 16_384))
@@ -109,6 +148,78 @@ when terminalSessionsSupported():
     doAssert session.exitCode() == 7
     doAssert "received after-timeout" in session.screen.plainText()
 
+  when defined(posix):
+    proc queueInputDuringAsyncWait() {.async.} =
+      let directory = createTempDir("terminex-input-", "")
+      defer:
+        removeDir(directory)
+      let gate = directory / "read"
+      let session = spawnChild(
+        "silent-input", [initTerminalEnvironmentVariable(InputGateVariable, gate)]
+      )
+      defer:
+        session.close()
+      let deadline = getMonoTime() + TestTimeout
+      while "ready for silent input" notin session.screen.plainText() and
+          getMonoTime() < deadline and session.running():
+        discard await session.pollAsync(100)
+      doAssert "ready for silent input" in session.screen.plainText()
+
+      let pending = session.pollAsync(10_000)
+      doAssert not pending.finished
+      session.write(repeat('x', SilentInputLength))
+      doAssert session.pendingWriteBytes() > 0
+      writeFile(gate, "")
+      doAssert await withTimeout(pending, 3_000),
+        "queued input did not wake the dispatcher"
+      discard pending.read()
+      while session.running() and getMonoTime() < deadline:
+        discard await session.pollAsync(100)
+      doAssert session.state() == tssExited, session.lastError()
+      doAssert session.exitCode() == 0
+      doAssert "received silent input" in session.screen.plainText()
+
+  when defined(windows):
+    proc runPowerShellCommand() =
+      let session = spawnTerminalSession(
+        initTerminalSpawnOptions(
+          shell = "powershell.exe",
+          command = "Write-Output ('terminex-length=' + (\"two words\").Length)",
+        )
+      )
+      defer:
+        session.close()
+      let deadline = getMonoTime() + TestTimeout
+      while session.running() and getMonoTime() < deadline:
+        discard session.waitPoll(100)
+      doAssert session.state() == tssExited, session.lastError()
+      doAssert session.exitCode() == 0, session.screen.plainText()
+      doAssert "terminex-length=9" in session.screen.plainText(),
+        session.screen.plainText()
+
+    proc writeAfterInputCloses() =
+      let session = spawnChild("closed-input")
+      defer:
+        session.close()
+      let deadline = getMonoTime() + TestTimeout
+      var inputClosed: bool
+      while not inputClosed and getMonoTime() < deadline:
+        try:
+          session.write("x")
+        except TerminexSessionError as error:
+          doAssert error.msg == "terminal input is closed", error.msg
+          inputClosed = true
+        if not inputClosed:
+          sleep(1)
+      doAssert inputClosed, "input writes continued succeeding after child exit"
+      doAssert session.running(), "the session still has output to drain"
+      doAssert not session.interrupt()
+      while session.running() and getMonoTime() < deadline:
+        discard session.waitPoll(100)
+      doAssert session.state() == tssExited, session.lastError()
+      doAssert session.exitCode() == 0
+      doAssert "output before input closed" in session.screen.plainText()
+
   proc closeFloodingChild() =
     let session = spawnChild("flood")
     defer:
@@ -135,6 +246,15 @@ when terminalSessionsSupported():
         waitFor drainWithAsyncDispatch()
       of "async-timeout":
         waitFor rearmAfterTimeout()
+      of "async-late-write":
+        when defined(posix):
+          waitFor queueInputDuringAsyncWait()
+      of "powershell":
+        when defined(windows):
+          runPowerShellCommand()
+      of "closed-input":
+        when defined(windows):
+          writeAfterInputCloses()
       of "close":
         closeFloodingChild()
       else:
@@ -165,6 +285,17 @@ when terminalSessionsSupported():
 
     test "async readiness can time out and re-arm before child output":
       runIsolated("async-timeout")
+
+    when defined(posix):
+      test "an idle async wait watches input queued after it begins":
+        runIsolated("async-late-write")
+
+    when defined(windows):
+      test "PowerShell receives quoted command text":
+        runIsolated("powershell")
+
+      test "closed ConPTY input rejects writes before final output is drained":
+        runIsolated("closed-input")
 
     test "closing a live output producer finishes":
       runIsolated("close")

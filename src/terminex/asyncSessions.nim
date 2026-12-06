@@ -55,9 +55,20 @@ proc pollAsync*[Cell, Line, Scrollback](
           ready.complete()
         true
 
+      var watchingWrites: bool
+      proc watchWritable() {.gcsafe.} =
+        if not watchingWrites and not ready.finished:
+          addWrite(fd, onReady)
+          watchingWrites = true
+
+      if not session.registerWriteWait(watchWritable):
+        raise
+          newException(TerminexSessionError, "terminal already has a readiness waiter")
+      defer:
+        session.unregisterWriteWait()
       addRead(fd, onReady)
       if session.pendingWriteBytes() > 0:
-        addWrite(fd, onReady)
+        watchWritable()
       discard await withTimeout(ready, timeoutMilliseconds)
     elif defined(windows) and compileOption("threads"):
       var wakeup = AsyncWakeup(event: newAsyncEvent())

@@ -255,7 +255,7 @@ proc spawnChild(
     of "cmd", "cmd.exe":
       commandLine.add(" /d /s /c \"" & command & "\"")
     of "pwsh", "pwsh.exe", "powershell", "powershell.exe":
-      commandLine.add(" -NoLogo -Command " & command)
+      commandLine.add(" -NoLogo -Command " & quoteShellWindows(command))
     else:
       commandLine.add(" -lc " & quoteShellWindows(command))
   var
@@ -413,9 +413,10 @@ proc pendingInput*(terminal: WindowsTerminal): int =
       result = terminal.inputQueue.count + terminal.writing
 
 proc queueInput*(terminal: WindowsTerminal, data: string): int =
+  ## Return the bytes accepted or -1 when the input pipe is closed.
   withLock terminal.lock:
     if terminal.writerDone or terminal.exited:
-      return data.len
+      return -1
     result = min(data.len, PipeBuffer - terminal.inputQueue.count)
     if result != 0:
       terminal.inputQueue.push(unsafeAddr data[0], result)

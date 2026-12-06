@@ -76,6 +76,7 @@ type
     when defined(posix):
       xMasterFd: cint
       xChildPid: Pid
+      xWatchWritable: proc() {.closure, gcsafe.}
     elif HasWindowsTerminal:
       xConsole: WindowsTerminal
 
@@ -407,7 +408,8 @@ when defined(posix):
 
 when HasWindowsTerminal:
   proc windowsEnvironment(options: TerminexSpawnOptions): string =
-    var overrides = @[("TERM", options.terminalName), ("COLORTERM", options.colorTerminal)]
+    var overrides =
+      @[("TERM", options.terminalName), ("COLORTERM", options.colorTerminal)]
     if options.terminalProgram.len > 0:
       overrides.add(("TERM_PROGRAM", options.terminalProgram))
     for variable in options.environment:
@@ -580,7 +582,10 @@ proc flushInput*[Cell, Line, Scrollback](
     result = session.tryWrite()
   elif HasWindowsTerminal:
     result = session.xConsole.queueInput(session.xPendingWrite)
-    if result == session.xPendingWrite.len:
+    if result < 0:
+      session.xPendingWrite.setLen(0)
+      raise newException(TerminexSessionError, "terminal input is closed")
+    elif result == session.xPendingWrite.len:
       session.xPendingWrite.setLen(0)
     elif result > 0:
       session.xPendingWrite = session.xPendingWrite[result .. ^1]
@@ -597,6 +602,9 @@ proc write*[Cell, Line, Scrollback](
     raise newException(TerminexSessionError, "terminal input buffer is full")
   session.xPendingWrite.add data
   discard session.flushInput()
+  when defined(posix):
+    if session.xPendingWrite.len > 0 and session.xWatchWritable != nil:
+      session.xWatchWritable()
 
 when defined(posix):
   proc recordExit[Cell, Line, Scrollback](
