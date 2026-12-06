@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.5.0
 
 - Add importable `terminex/selectorSessions` and `terminex/asyncSessions`
   adapters for standard-library terminal readiness.
