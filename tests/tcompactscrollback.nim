@@ -78,6 +78,19 @@ suite "terminex compact scrollback":
     expect IndexDefect:
       discard history[3]
 
+  test "discarding oldest lines preserves later indexing and capacity":
+    var history = initCompactScrollback[TerminexCell, TerminexLine](4)
+    for number in 0 ..< 7:
+      history.add(numberedLine(number))
+    history.discardOldest(2)
+    check toSeq(history.items).mapIt(it[0].text) == @["5", "6"]
+    history.add(numberedLine(7))
+    check toSeq(history.items).mapIt(it[0].text) == @["5", "6", "7"]
+    history.discardOldest(10)
+    check history.len == 0
+    history.add(numberedLine(8))
+    check history[0][0].text == "8"
+
   test "zero capacity and clear release all logical history":
     var disabled = initCompactScrollback[TerminexCell, TerminexLine](-1)
     disabled.add(numberedLine(1))

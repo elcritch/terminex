@@ -123,6 +123,9 @@ func screen*(session: ThreadedTerminalSession): TerminalScreenSnapshot =
   session.cache
 func lineAtAbsolute*(session: ThreadedTerminalSession, row: int): TerminexLine =
   session.cache.lineAtAbsolute(row)
+func lineWrapWidthAtAbsolute*(session: ThreadedTerminalSession, row: int): int =
+  session.cache.lineWrapWidthAtAbsolute(row)
+
 func state*(session: ThreadedTerminalSession): TerminexSessionState =
   session.cachedState
 func running*(session: ThreadedTerminalSession): bool =

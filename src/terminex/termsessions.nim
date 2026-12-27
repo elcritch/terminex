@@ -297,6 +297,11 @@ func lineAtAbsolute*[Cell, Line, Scrollback](
 ): Line =
   session.xScreen.lineAtAbsolute(index)
 
+func lineWrapWidthAtAbsolute*[Cell, Line, Scrollback](
+    session: TerminexSession[Cell, Line, Scrollback], index: int
+): int =
+  session.xScreen.lineWrapWidthAtAbsolute(index)
+
 func state*[Cell, Line, Scrollback](
     session: TerminexSession[Cell, Line, Scrollback]
 ): TerminexSessionState =

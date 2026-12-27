@@ -21,6 +21,9 @@ type
     saved: seq[CustomLine]
     capacity: int
 
+  OneLineScrollback = object
+    saved: seq[CustomLine]
+
 func initTerminalCell(
     _: typedesc[CustomCell], text = "", style = initTerminalStyle()
 ): CustomCell =
@@ -68,6 +71,23 @@ proc add(scrollback: var CustomScrollback, line: sink CustomLine) =
   scrollback.saved.add(line)
 
 proc clear(scrollback: var CustomScrollback) =
+  scrollback.saved.setLen(0)
+
+func initScrollback(_: typedesc[OneLineScrollback], capacity: int): OneLineScrollback =
+  discard capacity
+
+func len(scrollback: OneLineScrollback): int =
+  scrollback.saved.len
+
+iterator items(scrollback: OneLineScrollback): CustomLine =
+  for line in scrollback.saved:
+    yield line
+
+proc add(scrollback: var OneLineScrollback, line: sink CustomLine) =
+  scrollback.saved.setLen(0)
+  scrollback.saved.add(line)
+
+proc clear(scrollback: var OneLineScrollback) =
   scrollback.saved.setLen(0)
 
 static:
@@ -165,6 +185,125 @@ suite "terminex terminal screen and parser":
     check screen.scrollbackCount == 2
     check screen.plainText() == "ABCDE\nF\nG\nH\nI"
     check screen.cursor.position == initTerminalPosition(2, 1)
+
+  test "soft wraps retain their width across history, hard breaks and erasure":
+    var
+      screen = initTerminalScreen(4, 2, maxScrollback = 2)
+      parser = initTerminalParser()
+    screen.feed(parser, "abcdE")
+    check screen.lineWrapWidthAtAbsolute(0) == 4
+    check screen.lineWrapWidthAtAbsolute(1) == -1
+    screen.feed(parser, "\r\nnext")
+    check screen.scrollbackCount() == 1
+    check screen.lineWrapWidthAtAbsolute(0) == 4
+    check screen.lineWrapWidthAtAbsolute(1) == -1
+    screen.feed(parser, "\r\nlast\r\nend")
+    check screen.scrollbackCount() == 2
+    check screen.lineWrapWidthAtAbsolute(0) == -1
+    check screen.lineWrapWidthAtAbsolute(1) == -1
+    screen.clearScrollback()
+    check screen.lineWrapWidthAtAbsolute(-1) == -1
+    check screen.lineWrapWidthAtAbsolute(screen.totalLineCount()) == -1
+
+  test "wide characters wrap before the final cell and survive screen changes":
+    var
+      screen = initTerminalScreen(5, 3)
+      parser = initTerminalParser()
+    screen.feed(parser, "abcd界")
+    check screen.lineWrapWidth(0) == 4
+    check screen.cellAt(1, 0).text == "界"
+    screen.useAlternateScreen(true, false)
+    check screen.lineWrapWidth(0) == -1
+    screen.useAlternateScreen(false, false)
+    check screen.lineWrapWidth(0) == 4
+    screen.resize(5, 4)
+    check screen.lineWrapWidth(0) == 4
+    screen.resize(6, 4)
+    check screen.lineWrapWidth(0) == -1
+    screen.feed(parser, "\x1b[H1234567\x1b[H\x1b[K")
+    check screen.lineWrapWidth(0) == -1
+
+  test "screen switches and scrolling break only invalid wrap links":
+    var
+      screen = initTerminalScreen(4, 2, maxScrollback = 3)
+      parser = initTerminalParser()
+    screen.feed(parser, "abcdefghI")
+    check screen.scrollbackCount() == 1
+    check screen.lineWrapWidthAtAbsolute(0) == 4
+    check screen.lineWrapWidthAtAbsolute(1) == 4
+    screen.useAlternateScreen(true, false)
+    check screen.lineWrapWidthAtAbsolute(0) == -1
+    screen.useAlternateScreen(false, false)
+    check screen.lineWrapWidthAtAbsolute(0) == 4
+    check screen.lineWrapWidthAtAbsolute(1) == 4
+    screen.scrollDown(1)
+    check screen.lineWrapWidth(1) == -1
+
+  test "line replacement clears the incoming history wrap":
+    for operation in 0 .. 2:
+      var
+        screen = initTerminalScreen(4, 2, maxScrollback = 3)
+        parser = initTerminalParser()
+      screen.feed(parser, "abcdefghI")
+      check screen.lineWrapWidthAtAbsolute(0) == 4
+      case operation
+      of 0:
+        screen.scrollDown()
+      of 1:
+        screen.moveCursor(0, 0)
+        screen.insertLines()
+      else:
+        screen.moveCursor(0, 0)
+        screen.deleteLines()
+      check screen.lineWrapWidthAtAbsolute(0) == -1
+
+  test "region scrolling distinguishes explicit scrolls from automatic wrapping":
+    var
+      screen = initTerminalScreen(4, 4, maxScrollback = 3)
+      parser = initTerminalParser()
+    screen.feed(parser, "abcdefghijklM")
+    screen.setScrollRegion(0, 1)
+    screen.scrollUp()
+    check screen.lineWrapWidthAtAbsolute(screen.scrollbackCount()) == -1
+
+    screen.reset()
+    screen.setScrollRegion(0, 1)
+    screen.feed(parser, "abcdefghi")
+    check screen.lineWrapWidthAtAbsolute(screen.scrollbackCount()) == 4
+
+    screen.reset()
+    screen.setScrollRegion(0, 1)
+    screen.moveCursor(3, 0)
+    screen.feed(parser, "abcde")
+    check screen.lineWrapWidth(3) == -1
+
+  test "narrow wrap boundaries retain newly populated trailing cells":
+    var
+      screen = initTerminalScreen(5, 2)
+      parser = initTerminalParser()
+    screen.feed(parser, "ABCDE\x1b[1;5H界")
+    check screen.cellAt(0, 4).text == "E"
+    check screen.lineWrapWidth(0) == 5
+    screen.reset()
+    screen.feed(parser, "abcd界")
+    check screen.lineWrapWidth(0) == 4
+    screen.feed(parser, "\x1b[1;5HX")
+    check screen.cellAt(0, 4).text == "X"
+    check screen.lineWrapWidth(0) == 5
+
+  test "custom scrollback with a smaller capacity keeps wrap metadata aligned":
+    var
+      screen = initTerminalScreen(
+        TerminexScreen[CustomCell, CustomLine, OneLineScrollback],
+        columns = 4,
+        rows = 1,
+        maxScrollback = 3,
+      )
+      parser = initTerminalParser()
+    parser.feed(screen, "one\r\nabcdEFGHx")
+    check screen.scrollbackCount() == 1
+    check screen.lineAtAbsolute(0)[0].glyph == "E"
+    check screen.lineWrapWidthAtAbsolute(0) == 4
 
   test "bounded scrollback retains newest lines in logical order":
     var

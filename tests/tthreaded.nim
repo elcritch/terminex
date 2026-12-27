@@ -2,7 +2,7 @@ when defined(features.terminex.sigils) or defined(feature.terminex.sigils):
   ## The command/snapshot path must also work without a native PTY backend.
   import std/[atomics, monotimes, os, strutils, tempfiles, times, unittest]
   import sigils/[core, threads]
-  import threading/smartptrs
+  import thetos/sharedptr
   import terminex/threaded
   import ./support/threadedhelpers
 
