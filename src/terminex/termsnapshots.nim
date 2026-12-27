@@ -11,7 +11,9 @@ type
     info*: TerminexScreenInfo
     maxScrollback*: int
     history: CompactScrollback[TerminexCell, TerminexLine]
+    historyWrapWidths: RingBuffer[int]
     lines: seq[TerminexLine]
+    lineWrapWidths: seq[int]
 
   TerminalScreenUpdate* = object
     ## Owned live rows and history since an acknowledged screen snapshot.
@@ -20,6 +22,10 @@ type
     maxScrollback*: int
     historyStart*: uint64
     history*, lines*: seq[TerminexLine]
+    historyWrapWidths*, lineWrapWidths*: seq[int]
+    lastHistoryWrapWidth*: int
+    changedHistorySerial*: uint64
+    changedHistoryWrapWidth*: int
 
 func columns*(screen: TerminalScreenSnapshot): int =
   screen.info.columns
@@ -51,6 +57,19 @@ func lineAtAbsolute*(screen: TerminalScreenSnapshot, row: int): TerminexLine =
     result = screen.history[row]
   elif row >= screen.history.len:
     result = screen.lineAt(row - screen.history.len)
+
+func lineWrapWidthAtAbsolute*(screen: TerminalScreenSnapshot, row: int): int =
+  ## Number of cells before an automatic wrap, or -1 for a hard line end.
+  if row < 0 or row >= screen.totalLineCount():
+    return -1
+  if row < screen.history.len:
+    if row < screen.historyWrapWidths.len:
+      return screen.historyWrapWidths[row] - 1
+    return -1
+  let liveRow = row - screen.history.len
+  if liveRow < screen.lineWrapWidths.len:
+    return screen.lineWrapWidths[liveRow] - 1
+  -1
 
 func cellAt*(screen: TerminalScreenSnapshot, row, column: int): TerminexCell =
   if row in 0 ..< screen.lines.len and column in 0 ..< screen.lines[row].len:
@@ -89,12 +108,45 @@ proc applySnapshot*(
       added < update.historyStart:
     screen.history =
       initCompactScrollback[TerminexCell, TerminexLine](update.maxScrollback)
+    screen.historyWrapWidths = initRingBuffer[int](update.maxScrollback)
     added = update.historyStart
   for index in int(added - update.historyStart) ..< update.history.len:
     screen.history.add(move(update.history[index]))
+    screen.historyWrapWidths.add(
+      if index < update.historyWrapWidths.len:
+        update.historyWrapWidths[index]
+      else:
+        0
+    )
+  let oldest = (
+    if info.scrollbackLinesAdded >= uint64(screen.history.len):
+      info.scrollbackLinesAdded - uint64(screen.history.len)
+    else:
+      0'u64
+  )
+  # Cumulative updates may overlap rows already applied to the cache. Their
+  # cells are unchanged, but their wrap metadata can have changed meanwhile.
+  for index in 0 ..< update.history.len:
+    let serial = update.historyStart + uint64(index) + 1
+    if serial > oldest and serial <= info.scrollbackLinesAdded:
+      let destination = int(serial - oldest - 1)
+      if destination < screen.historyWrapWidths.len:
+        screen.historyWrapWidths[destination] = (
+          if index < update.historyWrapWidths.len: update.historyWrapWidths[index]
+          else: 0
+        )
+  if update.changedHistorySerial > oldest and
+      update.changedHistorySerial <= info.scrollbackLinesAdded:
+    let index = int(update.changedHistorySerial - oldest - 1)
+    if index < screen.historyWrapWidths.len:
+      screen.historyWrapWidths[index] = update.changedHistoryWrapWidth
+  if screen.historyWrapWidths.len > 0:
+    screen.historyWrapWidths[screen.historyWrapWidths.len - 1] =
+      update.lastHistoryWrapWidth
   screen.maxScrollback = update.maxScrollback
   screen.info = info
   screen.lines = ensureMove update.lines
+  screen.lineWrapWidths = ensureMove update.lineWrapWidths
 
 proc captureScreenUpdate*[Scrollback](
     session: TerminexSession[TerminexCell, TerminexLine, Scrollback],
@@ -111,10 +163,24 @@ proc captureScreenUpdate*[Scrollback](
       max(oldest, acknowledged.scrollbackLinesAdded)
     else:
       oldest
+  # A previously acknowledged tail can change and then become an interior row
+  # before this update is captured.
+  if acknowledged.scrollbackResetCount == result.info.scrollbackResetCount and
+      acknowledged.scrollbackLinesAdded > oldest and
+      acknowledged.scrollbackLinesAdded <= result.info.scrollbackLinesAdded:
+    let index = int(acknowledged.scrollbackLinesAdded - oldest - 1)
+    result.changedHistorySerial = acknowledged.scrollbackLinesAdded
+    result.changedHistoryWrapWidth = session.lineWrapWidthAtAbsolute(index) + 1
   for row in int(result.historyStart - oldest) ..< result.info.scrollbackCount:
     result.history.add session.lineAtAbsolute(row)
+    result.historyWrapWidths.add session.lineWrapWidthAtAbsolute(row) + 1
+  if result.info.scrollbackCount > 0:
+    result.lastHistoryWrapWidth =
+      session.lineWrapWidthAtAbsolute(result.info.scrollbackCount - 1) + 1
   for row in 0 ..< result.info.rows:
-    result.lines.add session.lineAtAbsolute(result.info.scrollbackCount + row)
+    let absoluteRow = result.info.scrollbackCount + row
+    result.lines.add session.lineAtAbsolute(absoluteRow)
+    result.lineWrapWidths.add session.lineWrapWidthAtAbsolute(absoluteRow) + 1
 
 proc copyScreen*[Scrollback](
     session: TerminexSession[TerminexCell, TerminexLine, Scrollback]

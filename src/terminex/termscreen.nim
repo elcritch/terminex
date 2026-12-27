@@ -139,6 +139,8 @@ type
     columns*, rows*: int
     cells: seq[Cell]
     scrollback: Scrollback
+    wrapWidths: seq[int]
+    scrollbackWrapWidths: RingBuffer[int]
     rowOrigin: int
     maxScrollback*: int
     scrollbackLinesAdded*: uint64 ## History append count, including evicted lines.
@@ -157,7 +159,10 @@ type
     tabStops: seq[bool]
     saved: TerminexSavedState
     primaryCells: seq[Cell]
+    primaryWrapWidths: seq[int]
     primaryRowOrigin: int
+    primaryHistoryWrapWidth: int
+    primaryHistoryLinesAdded: uint64
     primarySaved: TerminexSavedState
     wrapPending: bool
     lastPrintedText: string
@@ -255,6 +260,20 @@ func cellIndex[Cell, Line, Scrollback](
 ): int =
   ((screen.rowOrigin + row) mod screen.rows) * screen.columns + column
 
+func lineWrapWidth*[Cell, Line, Scrollback](
+    screen: TerminexScreen[Cell, Line, Scrollback], row: int
+): int =
+  ## Number of cells before an automatic wrap, or -1 for a hard line end.
+  if row notin 0 ..< screen.rows:
+    return -1
+  screen.wrapWidths[(screen.rowOrigin + row) mod screen.rows] - 1
+
+proc setLineWrapWidth[Cell, Line, Scrollback](
+    screen: var TerminexScreen[Cell, Line, Scrollback], row, width: int
+) =
+  if row in 0 ..< screen.rows:
+    screen.wrapWidths[(screen.rowOrigin + row) mod screen.rows] = width + 1
+
 func contains*[Cell, Line, Scrollback](
     screen: TerminexScreen[Cell, Line, Scrollback], position: TerminexPosition
 ): bool =
@@ -315,6 +334,16 @@ func lineAtAbsolute*[Cell, Line, Scrollback](
       return initTerminalLine(Line, 0)
   screen.lineAt(index - screen.scrollback.len)
 
+func lineWrapWidthAtAbsolute*[Cell, Line, Scrollback](
+    screen: TerminexScreen[Cell, Line, Scrollback], index: int
+): int =
+  ## The wrap width of a saved or live row, or -1 when it has a hard end.
+  if index < 0 or index >= screen.totalLineCount():
+    return -1
+  if index < screen.scrollbackCount():
+    return screen.scrollbackWrapWidths[index] - 1
+  screen.lineWrapWidth(index - screen.scrollbackCount())
+
 func pendingReplies*[Cell, Line, Scrollback](
     screen: TerminexScreen[Cell, Line, Scrollback]
 ): seq[string] =
@@ -367,8 +396,10 @@ proc initTerminalScreen*[
   result.columns = max(columns, 1)
   result.rows = max(rows, 1)
   result.cells = newSeqWith(result.columns * result.rows, result.makeCell())
+  result.wrapWidths = newSeq[int](result.rows)
   result.maxScrollback = max(maxScrollback, 0)
   result.scrollback = initScrollback(Scrollback, result.maxScrollback)
+  result.scrollbackWrapWidths = initRingBuffer[int](result.maxScrollback)
   result.cursor = initTerminalCursor()
   result.style = initTerminalStyle()
   result.modes = initTerminalModes()
@@ -402,8 +433,13 @@ proc initTerminalScreen*(
 proc setCell[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback], row, column: int, cell: Cell
 ) =
+  mixin cellText, cellContinuation
   if screen.contains(initTerminalPosition(row, column)):
     screen.cells[screen.cellIndex(row, column)] = cell
+    if column == screen.columns - 1 and (cell.cellText.len > 0 or cell.cellContinuation):
+      let wrapWidth = screen.lineWrapWidth(row)
+      if wrapWidth >= 0 and column >= wrapWidth:
+        screen.setLineWrapWidth(row, column + 1)
 
 proc clearWideCell[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback], row, column: int
@@ -430,6 +466,8 @@ proc clearRange[Cell, Line, Scrollback](
     last = clamp(lastColumn, 0, screen.columns - 1)
   if first > last:
     return
+  if last == screen.columns - 1:
+    screen.setLineWrapWidth(row, -1)
   screen.clearWideCell(row, first)
   screen.clearWideCell(row, last)
   for column in first .. last:
@@ -439,6 +477,7 @@ proc clearLine[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback], row: int
 ) =
   screen.clearRange(row, 0, screen.columns - 1)
+  screen.setLineWrapWidth(row, -1)
 
 proc clearScrollback*[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback]
@@ -448,18 +487,37 @@ proc clearScrollback*[Cell, Line, Scrollback](
   if screen.scrollback.len == 0:
     return
   screen.scrollback.clear()
+  screen.scrollbackWrapWidths.clear()
   inc screen.scrollbackResetCount
   screen.markChanged()
 
 proc appendScrollback[Cell, Line, Scrollback](
-    screen: var TerminexScreen[Cell, Line, Scrollback], line: sink Line
+    screen: var TerminexScreen[Cell, Line, Scrollback], line: sink Line, wrapWidth: int
 ) =
-  mixin add
+  mixin add, len
+  let previousCount = screen.scrollback.len
   screen.scrollback.add(line)
+  let retainedCount = screen.scrollback.len
+  if retainedCount == 0:
+    screen.scrollbackWrapWidths.clear()
+  elif retainedCount == previousCount + 1 or
+      (retainedCount == previousCount and retainedCount == screen.maxScrollback):
+    screen.scrollbackWrapWidths.add(wrapWidth + 1)
+  else:
+    # A custom scrollback may retain fewer rows than the requested capacity.
+    let previousWidths = move(screen.scrollbackWrapWidths)
+    screen.scrollbackWrapWidths = initRingBuffer[int](screen.maxScrollback)
+    let retainedPrevious = min(previousWidths.len, retainedCount - 1)
+    for index in previousWidths.len - retainedPrevious ..< previousWidths.len:
+      screen.scrollbackWrapWidths.add(previousWidths[index])
+    screen.scrollbackWrapWidths.add(wrapWidth + 1)
   inc screen.scrollbackLinesAdded
 
 proc replaceLine[Cell, Line, Scrollback](
-    screen: var TerminexScreen[Cell, Line, Scrollback], row: int, line: Line
+    screen: var TerminexScreen[Cell, Line, Scrollback],
+    row: int,
+    line: Line,
+    wrapWidth: int,
 ) =
   mixin len, `[]`
   for column in 0 ..< screen.columns:
@@ -472,56 +530,98 @@ proc replaceLine[Cell, Line, Scrollback](
         screen.makeCell(),
     )
 
-proc scrollUp*[Cell, Line, Scrollback](
-    screen: var TerminexScreen[Cell, Line, Scrollback], count = 1
+  screen.setLineWrapWidth(row, wrapWidth)
+
+proc breakWrapBefore[Cell, Line, Scrollback](
+    screen: var TerminexScreen[Cell, Line, Scrollback], row: int
+) =
+  if row > 0:
+    screen.setLineWrapWidth(row - 1, -1)
+  elif screen.scrollbackWrapWidths.len > 0:
+    screen.scrollbackWrapWidths[screen.scrollbackWrapWidths.len - 1] = 0
+
+proc scrollUpImpl[Cell, Line, Scrollback](
+    screen: var TerminexScreen[Cell, Line, Scrollback],
+    count: int,
+    preserveBottomWrap: bool,
 ) =
   let amount = min(max(count, 0), screen.scrollBottom - screen.scrollTop + 1)
+  if amount == 0:
+    return
   if screen.scrollTop == 0 and screen.scrollBottom == screen.rows - 1:
     for _ in 0 ..< amount:
-      screen.appendScrollback(screen.lineAt(0))
+      screen.appendScrollback(screen.lineAt(0), screen.lineWrapWidth(0))
       screen.rowOrigin = (screen.rowOrigin + 1) mod screen.rows
       screen.clearLine(screen.rows - 1)
+      if not preserveBottomWrap:
+        screen.breakWrapBefore(screen.rows - 1)
     if amount > 0:
       screen.markChanged()
     return
+  if screen.scrollTop > 0:
+    screen.setLineWrapWidth(screen.scrollTop - 1, -1)
   for _ in 0 ..< amount:
     # A partial region can still feed terminal history when anchored at row 0.
     # Inline TUIs use this to keep a live composer below finalized output.
     if screen.scrollTop == 0:
-      screen.appendScrollback(screen.lineAt(0))
+      screen.appendScrollback(screen.lineAt(0), screen.lineWrapWidth(0))
     for row in screen.scrollTop ..< screen.scrollBottom:
-      screen.replaceLine(row, screen.lineAt(row + 1))
+      screen.replaceLine(row, screen.lineAt(row + 1), screen.lineWrapWidth(row + 1))
     screen.clearLine(screen.scrollBottom)
+    if not preserveBottomWrap:
+      screen.breakWrapBefore(screen.scrollBottom)
   if amount > 0:
     screen.markChanged()
+
+proc scrollUp*[Cell, Line, Scrollback](
+    screen: var TerminexScreen[Cell, Line, Scrollback], count = 1
+) =
+  screen.scrollUpImpl(count, false)
 
 proc scrollDown*[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback], count = 1
 ) =
   let amount = min(max(count, 0), screen.scrollBottom - screen.scrollTop + 1)
+  if amount == 0:
+    return
+  screen.breakWrapBefore(screen.scrollTop)
   if screen.scrollTop == 0 and screen.scrollBottom == screen.rows - 1:
     for _ in 0 ..< amount:
       screen.rowOrigin = (screen.rowOrigin + screen.rows - 1) mod screen.rows
       screen.clearLine(0)
+      screen.setLineWrapWidth(screen.rows - 1, -1)
     if amount > 0:
       screen.markChanged()
     return
+  if screen.scrollTop > 0:
+    screen.setLineWrapWidth(screen.scrollTop - 1, -1)
   for _ in 0 ..< amount:
     for row in countdown(screen.scrollBottom, screen.scrollTop + 1):
-      screen.replaceLine(row, screen.lineAt(row - 1))
+      screen.replaceLine(row, screen.lineAt(row - 1), screen.lineWrapWidth(row - 1))
     screen.clearLine(screen.scrollTop)
+    screen.setLineWrapWidth(screen.scrollBottom, -1)
   if amount > 0:
+    screen.markChanged()
+
+proc advanceLine[Cell, Line, Scrollback](
+    screen: var TerminexScreen[Cell, Line, Scrollback], wrapWidth: int
+) =
+  let row = screen.cursor.position.row
+  let canAdvance = row == screen.scrollBottom or row < screen.rows - 1
+  screen.setLineWrapWidth(row, if canAdvance: wrapWidth else: -1)
+  screen.wrapPending = false
+  if row == screen.scrollBottom:
+    screen.scrollUpImpl(1, wrapWidth >= 0)
+  elif row < screen.rows - 1:
+    inc screen.cursor.position.row
+    screen.markChanged()
+  else:
     screen.markChanged()
 
 proc lineFeed*[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback]
 ) =
-  screen.wrapPending = false
-  if screen.cursor.position.row == screen.scrollBottom:
-    screen.scrollUp()
-  elif screen.cursor.position.row < screen.rows - 1:
-    inc screen.cursor.position.row
-    screen.markChanged()
+  screen.advanceLine(-1)
 
 proc reverseIndex*[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback]
@@ -646,10 +746,14 @@ proc insertLines*[Cell, Line, Scrollback](
   if row notin screen.scrollTop .. screen.scrollBottom:
     return
   let amount = min(max(count, 1), screen.scrollBottom - row + 1)
+  screen.breakWrapBefore(row)
   for target in countdown(screen.scrollBottom, row + amount):
-    screen.replaceLine(target, screen.lineAt(target - amount))
+    screen.replaceLine(
+      target, screen.lineAt(target - amount), screen.lineWrapWidth(target - amount)
+    )
   for target in row ..< row + amount:
     screen.clearLine(target)
+  screen.setLineWrapWidth(screen.scrollBottom, -1)
   screen.markChanged()
 
 proc deleteLines*[Cell, Line, Scrollback](
@@ -659,8 +763,11 @@ proc deleteLines*[Cell, Line, Scrollback](
   if row notin screen.scrollTop .. screen.scrollBottom:
     return
   let amount = min(max(count, 1), screen.scrollBottom - row + 1)
+  screen.breakWrapBefore(row)
   for target in row .. screen.scrollBottom - amount:
-    screen.replaceLine(target, screen.lineAt(target + amount))
+    screen.replaceLine(
+      target, screen.lineAt(target + amount), screen.lineWrapWidth(target + amount)
+    )
   for target in screen.scrollBottom - amount + 1 .. screen.scrollBottom:
     screen.clearLine(target)
   screen.markChanged()
@@ -693,6 +800,7 @@ proc attachCombiningRune[Cell, Line, Scrollback](
 proc writeText*[Cell, Line, Scrollback](
     screen: var TerminexScreen[Cell, Line, Scrollback], text: string
 ) =
+  mixin cellText, cellContinuation
   let runes = text.toRunes()
   if runes.len == 0:
     return
@@ -702,12 +810,20 @@ proc writeText*[Cell, Line, Scrollback](
     return
   if screen.wrapPending and screen.modes.autoWrap:
     screen.cursor.position.column = 0
-    screen.lineFeed()
+    screen.advanceLine(screen.columns)
   screen.wrapPending = false
   if width == 2 and screen.cursor.position.column == screen.columns - 1:
     if screen.modes.autoWrap:
+      let
+        finalCell = screen.cellAt(screen.cursor.position.row, screen.columns - 1)
+        wrapWidth = (
+          if finalCell.cellText.len > 0 or finalCell.cellContinuation:
+            screen.columns
+          else:
+            screen.columns - 1
+        )
       screen.cursor.position.column = 0
-      screen.lineFeed()
+      screen.advanceLine(wrapWidth)
     else:
       return
   if screen.modes.insert:
@@ -849,16 +965,32 @@ proc useAlternateScreen*[Cell, Line, Scrollback](
   if enabled:
     if saveRestore:
       screen.saveCursor()
+    screen.primaryHistoryLinesAdded = screen.scrollbackLinesAdded
+    if screen.scrollbackWrapWidths.len > 0:
+      let last = screen.scrollbackWrapWidths.len - 1
+      screen.primaryHistoryWrapWidth = screen.scrollbackWrapWidths[last]
+      screen.scrollbackWrapWidths[last] = 0
     screen.primaryCells = move(screen.cells)
+    screen.primaryWrapWidths = move(screen.wrapWidths)
     screen.primaryRowOrigin = screen.rowOrigin
     screen.primarySaved = screen.saved
     screen.cells = newSeqWith(screen.columns * screen.rows, screen.makeCell())
+    screen.wrapWidths = newSeq[int](screen.rows)
     screen.rowOrigin = 0
     screen.cursor.position = initTerminalPosition(0, 0)
     screen.wrapPending = false
     screen.alternateScreen = true
   else:
+    if screen.scrollbackWrapWidths.len > 0:
+      let last = screen.scrollbackWrapWidths.len - 1
+      screen.scrollbackWrapWidths[last] = (
+        if screen.scrollbackLinesAdded == screen.primaryHistoryLinesAdded:
+          screen.primaryHistoryWrapWidth
+        else:
+          0
+      )
     screen.cells = move(screen.primaryCells)
+    screen.wrapWidths = move(screen.primaryWrapWidths)
     screen.primaryCells = @[]
     screen.rowOrigin = screen.primaryRowOrigin
     screen.primaryRowOrigin = 0
@@ -928,10 +1060,29 @@ proc resize*[Cell, Line, Scrollback](
     nextRows = max(rows, 1)
   if nextColumns == screen.columns and nextRows == screen.rows:
     return
+  var nextWrapWidths = newSeq[int](nextRows)
+  if nextColumns == screen.columns:
+    for row in 0 ..< min(screen.rows, nextRows):
+      nextWrapWidths[row] = screen.lineWrapWidth(row) + 1
+    if nextRows < screen.rows:
+      nextWrapWidths[^1] = 0
+  else:
+    screen.primaryHistoryWrapWidth = 0
+    if screen.scrollbackWrapWidths.len > 0:
+      screen.scrollbackWrapWidths[screen.scrollbackWrapWidths.len - 1] = 0
   screen.cells = screen.resizeCells(
     screen.cells, screen.rowOrigin, screen.columns, screen.rows, nextColumns, nextRows
   )
+  screen.wrapWidths = move(nextWrapWidths)
   if screen.primaryCells.len > 0:
+    var nextPrimaryWrapWidths = newSeq[int](nextRows)
+    if nextColumns == screen.columns:
+      for row in 0 ..< min(screen.rows, nextRows):
+        nextPrimaryWrapWidths[row] =
+          screen.primaryWrapWidths[(screen.primaryRowOrigin + row) mod screen.rows]
+      if nextRows < screen.rows:
+        nextPrimaryWrapWidths[^1] = 0
+    screen.primaryWrapWidths = move(nextPrimaryWrapWidths)
     screen.primaryCells = screen.resizeCells(
       screen.primaryCells, screen.primaryRowOrigin, screen.columns, screen.rows,
       nextColumns, nextRows,

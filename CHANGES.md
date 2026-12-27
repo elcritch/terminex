@@ -1,5 +1,10 @@
 # Changes
 
+## 0.5.1
+
+- Preserve soft-wrap boundaries across terminal screens, scrollback, and
+  threaded snapshots so clients can reconstruct wrapped text.
+
 ## 0.5.0
 
 - Add importable `terminex/selectorSessions` and `terminex/asyncSessions`

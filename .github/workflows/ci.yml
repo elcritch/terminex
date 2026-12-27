@@ -15,7 +15,7 @@ jobs:
         integration: [core, sigils]
     runs-on: ${{ matrix.os }}
     env:
-      NIM_VERSION: 2.2.10
+      NIM_VERSION: ${{ matrix.integration == 'sigils' && '2.2.12' || '2.2.10' }}
     steps:
       - uses: actions/checkout@v4
 
