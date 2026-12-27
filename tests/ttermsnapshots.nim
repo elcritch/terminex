@@ -175,6 +175,15 @@ suite "Owned terminal snapshots":
     check screen.lineWrapWidthAtAbsolute(0) == -1
     check screen.lineWrapWidthAtAbsolute(1) == -1
 
+  test "manually constructed updates can omit screen metadata":
+    let update =
+      TerminalScreenUpdate(maxScrollback: 5, history: @[@[initTerminalCell("x")]])
+    var screen: TerminalScreenSnapshot
+    screen.applySnapshot(update)
+    check screen.scrollbackCount() == 1
+    check screen.lineAtAbsolute(0)[0].text == "x"
+    check screen.lineWrapWidthAtAbsolute(0) == -1
+
   test "snapshots respect a custom scrollback's lower retained capacity":
     let session = newTerminalSession(
       TerminexScreen[TerminexCell, TerminexLine, TwoLineHistory],

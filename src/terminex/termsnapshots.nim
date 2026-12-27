@@ -25,6 +25,7 @@ type
     historyWrapWidths*, lineWrapWidths*: seq[int]
     changedHistorySerial*: uint64
     changedHistoryWrapWidth*: int
+    historyCountValid: bool
 
 func columns*(screen: TerminalScreenSnapshot): int =
   screen.info.columns
@@ -120,7 +121,10 @@ proc applySnapshot*(
         else:
           0
       )
-  let excess = max(screen.history.len - info.scrollbackCount, 0)
+  let excess = (
+    if update.historyCountValid: max(screen.history.len - info.scrollbackCount, 0)
+    else: 0
+  )
   if excess > 0:
     screen.history.discardOldest(excess)
     for _ in 0 ..< min(excess, screen.historyWrapWidths.len):
@@ -161,6 +165,7 @@ proc captureScreenUpdate*[Scrollback](
   ## all retained history. Updates are cumulative until acknowledgement.
   result.info = session.screenInfo()
   result.maxScrollback = session.screen().maxScrollback
+  result.historyCountValid = true
   let oldest = result.info.scrollbackLinesAdded - uint64(result.info.scrollbackCount)
   result.historyStart =
     if acknowledged.scrollbackResetCount == result.info.scrollbackResetCount:
