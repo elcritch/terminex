@@ -1,6 +1,6 @@
 ## Owned values crossing the terminal worker boundary; no live session aliases.
 
-import std/strutils
+import std/[deques, strutils]
 import ./[compactscrollback, ringbuffer, termscreen, termsessions]
 
 export compactscrollback, ringbuffer, termscreen, termsessions
@@ -11,7 +11,7 @@ type
     info*: TerminexScreenInfo
     maxScrollback*: int
     history: CompactScrollback[TerminexCell, TerminexLine]
-    historyWrapWidths: RingBuffer[int]
+    historyWrapWidths: Deque[int]
     lines: seq[TerminexLine]
     lineWrapWidths: seq[int]
 
@@ -23,7 +23,6 @@ type
     historyStart*: uint64
     history*, lines*: seq[TerminexLine]
     historyWrapWidths*, lineWrapWidths*: seq[int]
-    lastHistoryWrapWidth*: int
     changedHistorySerial*: uint64
     changedHistoryWrapWidth*: int
 
@@ -108,16 +107,24 @@ proc applySnapshot*(
       added < update.historyStart:
     screen.history =
       initCompactScrollback[TerminexCell, TerminexLine](update.maxScrollback)
-    screen.historyWrapWidths = initRingBuffer[int](update.maxScrollback)
+    screen.historyWrapWidths = initDeque[int]()
     added = update.historyStart
   for index in int(added - update.historyStart) ..< update.history.len:
     screen.history.add(move(update.history[index]))
-    screen.historyWrapWidths.add(
-      if index < update.historyWrapWidths.len:
-        update.historyWrapWidths[index]
-      else:
-        0
-    )
+    if update.maxScrollback > 0:
+      if screen.historyWrapWidths.len == update.maxScrollback:
+        discard screen.historyWrapWidths.popFirst()
+      screen.historyWrapWidths.addLast(
+        if index < update.historyWrapWidths.len:
+          update.historyWrapWidths[index]
+        else:
+          0
+      )
+  let excess = max(screen.history.len - info.scrollbackCount, 0)
+  if excess > 0:
+    screen.history.discardOldest(excess)
+    for _ in 0 ..< min(excess, screen.historyWrapWidths.len):
+      discard screen.historyWrapWidths.popFirst()
   let oldest = (
     if info.scrollbackLinesAdded >= uint64(screen.history.len):
       info.scrollbackLinesAdded - uint64(screen.history.len)
@@ -140,9 +147,6 @@ proc applySnapshot*(
     let index = int(update.changedHistorySerial - oldest - 1)
     if index < screen.historyWrapWidths.len:
       screen.historyWrapWidths[index] = update.changedHistoryWrapWidth
-  if screen.historyWrapWidths.len > 0:
-    screen.historyWrapWidths[screen.historyWrapWidths.len - 1] =
-      update.lastHistoryWrapWidth
   screen.maxScrollback = update.maxScrollback
   screen.info = info
   screen.lines = ensureMove update.lines
@@ -174,9 +178,6 @@ proc captureScreenUpdate*[Scrollback](
   for row in int(result.historyStart - oldest) ..< result.info.scrollbackCount:
     result.history.add session.lineAtAbsolute(row)
     result.historyWrapWidths.add session.lineWrapWidthAtAbsolute(row) + 1
-  if result.info.scrollbackCount > 0:
-    result.lastHistoryWrapWidth =
-      session.lineWrapWidthAtAbsolute(result.info.scrollbackCount - 1) + 1
   for row in 0 ..< result.info.rows:
     let absoluteRow = result.info.scrollbackCount + row
     result.lines.add session.lineAtAbsolute(absoluteRow)

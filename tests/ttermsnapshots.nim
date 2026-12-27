@@ -1,6 +1,30 @@
 import std/unittest
 import terminex/termsnapshots
 
+type TwoLineHistory = object
+  capacity: int
+  lines: seq[TerminexLine]
+
+func initScrollback(_: typedesc[TwoLineHistory], capacity: int): TwoLineHistory =
+  TwoLineHistory(capacity: min(max(capacity, 0), 2))
+
+func len(history: TwoLineHistory): int =
+  history.lines.len
+
+iterator items(history: TwoLineHistory): TerminexLine =
+  for line in history.lines:
+    yield line
+
+proc add(history: var TwoLineHistory, line: sink TerminexLine) =
+  if history.capacity == 0:
+    return
+  if history.lines.len == history.capacity:
+    history.lines.delete(0)
+  history.lines.add(line)
+
+proc clear(history: var TwoLineHistory) =
+  history.lines.setLen(0)
+
 suite "Owned terminal snapshots":
   test "skipped snapshots retain all history that fits the terminal capacity":
     let session = newCompactTerminalSession(columns = 12, rows = 2, maxScrollback = 3)
@@ -150,6 +174,25 @@ suite "Owned terminal snapshots":
     screen.applySnapshot(update)
     check screen.lineWrapWidthAtAbsolute(0) == -1
     check screen.lineWrapWidthAtAbsolute(1) == -1
+
+  test "snapshots respect a custom scrollback's lower retained capacity":
+    let session = newTerminalSession(
+      TerminexScreen[TerminexCell, TerminexLine, TwoLineHistory],
+      columns = 4,
+      rows = 1,
+      maxScrollback = 5,
+    )
+    session.processOutput("one\r\nabcdEFGHx")
+    var screen = session.copyScreen()
+    check screen.scrollbackCount() == 2
+    let acknowledged = screen.info
+    session.processOutput("yz12")
+    screen.applySnapshot(session.captureScreenUpdate(acknowledged))
+    check screen.scrollbackCount() == 2
+    check screen.totalLineCount() == session.screenInfo().totalLineCount
+    for row in 0 ..< screen.totalLineCount():
+      check screen.lineAtAbsolute(row) == session.lineAtAbsolute(row)
+      check screen.lineWrapWidthAtAbsolute(row) == session.lineWrapWidthAtAbsolute(row)
 
   test "unchanged history is excluded after acknowledgement":
     let session = newCompactTerminalSession(columns = 12, rows = 2, maxScrollback = 10)

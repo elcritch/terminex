@@ -233,6 +233,13 @@ proc dropFirst[Cell, Line](scrollback: var CompactScrollback[Cell, Line]) =
     scrollback.payloadByteCount -= removedSegment.payloadByteCount
     scrollback.firstLineInSegment = 0
 
+proc discardOldest*[Cell, Line](
+    scrollback: var CompactScrollback[Cell, Line], count = 1
+) =
+  ## Discard up to `count` of the oldest retained lines.
+  for _ in 0 ..< min(max(count, 0), scrollback.len):
+    scrollback.dropFirst()
+
 proc add*[Cell, Line](scrollback: var CompactScrollback[Cell, Line], line: sink Line) =
   ## Encode and retain one immutable terminal line.
   if scrollback.capacity == 0:
